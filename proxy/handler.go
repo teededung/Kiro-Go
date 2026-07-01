@@ -971,12 +971,15 @@ func (h *Handler) handleClaudeMessagesInternal(w http.ResponseWriter, r *http.Re
 	effectiveReq := cloneClaudeRequestForThinking(&req, thinking)
 	thinkingResponseOpts := resolveClaudeThinkingResponseOptions(req.Thinking, thinkingCfg.ClaudeFormat)
 	estimatedInputTokens := estimateClaudeRequestInputTokens(effectiveReq)
-	cacheProfile := h.promptCache.BuildClaudeProfile(effectiveReq, estimatedInputTokens)
 
 	// 转换请求
 	thinkingEffort, _ := thinkingDelivery(actualModel, thinking, extractClaudeEffort(&req), thinkingBudget)
 	kiroPayload := ClaudeToKiro(&req, thinking, thinkingBudget)
 	upstreamInputEstimate := resolveUpstreamInputEstimate(kiroPayload, estimatedInputTokens)
+	cacheProfile := h.promptCache.BuildClaudeProfile(effectiveReq, estimatedInputTokens)
+	if cacheProfile == nil {
+		cacheProfile = h.promptCache.BuildKiroPayloadCacheProfile(kiroPayload, upstreamInputEstimate)
+	}
 	logInfo := newAPIRequestLogInfo(body, requestModel, thinking, thinkingBudget, thinkingEffort, kiroPayload, r)
 
 	// Stream or non-stream
@@ -1794,18 +1797,19 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	thinkingEffort, _ := thinkingDelivery(actualModel, thinking, extractOpenAIEffort(&req), thinkingBudget)
 	kiroPayload := OpenAIToKiro(&req, thinking, thinkingBudget)
 	upstreamInputEstimate := resolveUpstreamInputEstimate(kiroPayload, estimatedInputTokens)
+	cacheProfile := h.promptCache.BuildKiroPayloadCacheProfile(kiroPayload, upstreamInputEstimate)
 	logInfo := newAPIRequestLogInfo(body, requestModel, thinking, thinkingBudget, thinkingEffort, kiroPayload, r)
 
 	apiKeyID := apiKeyIDFromContext(r.Context())
 	if req.Stream {
-		h.handleOpenAIStream(w, kiroPayload, req.Model, thinking, upstreamInputEstimate, apiKeyID, logInfo)
+		h.handleOpenAIStream(w, kiroPayload, req.Model, thinking, upstreamInputEstimate, cacheProfile, apiKeyID, logInfo)
 	} else {
-		h.handleOpenAINonStream(w, kiroPayload, req.Model, thinking, upstreamInputEstimate, apiKeyID, logInfo)
+		h.handleOpenAINonStream(w, kiroPayload, req.Model, thinking, upstreamInputEstimate, cacheProfile, apiKeyID, logInfo)
 	}
 }
 
 // handleOpenAIStream OpenAI 流式响应
-func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, apiKeyID string, logInfo apiRequestLogInfo) {
+func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, cacheProfile *promptCacheProfile, apiKeyID string, logInfo apiRequestLogInfo) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -2114,6 +2118,8 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 			},
 		}
 
+		cacheUsage := h.promptCache.Compute(account.ID, cacheProfile)
+
 		err := CallKiroAPI(account, payload, callback)
 		if err != nil {
 			lastErr = err
@@ -2130,6 +2136,8 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 		if eventThinkingOpen {
 			sendChunk("", 3)
 		}
+
+		h.promptCache.Update(account.ID, cacheProfile)
 
 		inputTokens, usageSource = ResolveStreamInputTokens(callback.Usage, estimatedInputTokens, model)
 		outputContent, extractedReasoning := extractThinkingFromContent(rawContentBuilder.String())
@@ -2167,11 +2175,7 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 				"delta":         map[string]interface{}{},
 				"finish_reason": finishReason,
 			}},
-			"usage": map[string]int{
-				"prompt_tokens":     inputTokens,
-				"completion_tokens": outputTokens,
-				"total_tokens":      inputTokens + outputTokens,
-			},
+			"usage": buildOpenAIUsageMap(inputTokens, outputTokens, cacheUsage, cacheProfile != nil),
 		}
 		data, _ := json.Marshal(chunk)
 		fmt.Fprintf(w, "data: %s\n\n", string(data))
@@ -2190,7 +2194,7 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 }
 
 // handleOpenAINonStream OpenAI 非流式响应
-func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, apiKeyID string, logInfo apiRequestLogInfo) {
+func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, cacheProfile *promptCacheProfile, apiKeyID string, logInfo apiRequestLogInfo) {
 	excluded := make(map[string]bool)
 	var lastErr error
 	reqStart := time.Now()
@@ -2227,6 +2231,8 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 			OnCredits:  func(c float64) { credits = c },
 		}
 
+		cacheUsage := h.promptCache.Compute(account.ID, cacheProfile)
+
 		err := CallKiroAPI(account, payload, callback)
 		if err != nil {
 			lastErr = err
@@ -2234,6 +2240,8 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 			h.handleAccountFailure(account, err)
 			continue
 		}
+
+		h.promptCache.Update(account.ID, cacheProfile)
 
 		finalContent, extractedReasoning := extractThinkingFromContent(content)
 		if thinking && reasoningContent == "" && extractedReasoning != "" {
@@ -2253,6 +2261,9 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 
 		thinkingFormat := config.GetThinkingConfig().OpenAIFormat
 		resp := KiroToOpenAIResponseWithReasoning(finalContent, reasoningContent, toolUses, inputTokens, outputTokens, model, thinkingFormat)
+		if cacheProfile != nil {
+			resp["usage"] = buildOpenAIUsageMap(inputTokens, outputTokens, cacheUsage, true)
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(resp)
 		return

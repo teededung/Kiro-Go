@@ -425,6 +425,10 @@ func ClaudeToKiro(req *ClaudeRequest, thinking bool, thinkingBudget int) *KiroPa
 		truncatePayloadToLimit(payload, systemPrompt != "")
 	}
 
+	if !claudeHasExplicitCacheBreakpoints(req) {
+		applyAutoClaudeCachePoints(payload)
+	}
+
 	return payload
 }
 
@@ -1388,6 +1392,10 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool, thinkingBudget int) *KiroPa
 	applyThinkingEffort(payload, effort)
 	if payloadTruncateEnabled {
 		truncatePayloadToLimit(payload, systemPrompt != "")
+	}
+
+	if !openAIHasExplicitCacheBreakpoints(req) {
+		applyAutoOpenAICachePoints(payload)
 	}
 
 	return payload

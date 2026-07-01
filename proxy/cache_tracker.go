@@ -68,12 +68,30 @@ func newPromptCacheTracker(maxTTL time.Duration) *promptCacheTracker {
 	}
 }
 
+func (t *promptCacheTracker) BuildKiroPayloadCacheProfile(payload *KiroPayload, totalInputTokens int) *promptCacheProfile {
+	blocks := flattenKiroCacheBlocks(payload)
+	if len(blocks) == 0 {
+		return nil
+	}
+
+	model := ""
+	if payload != nil {
+		model = payload.ConversationState.CurrentMessage.UserInputMessage.ModelID
+	}
+
+	return buildPromptCacheProfileFromBlocks(blocks, model, totalInputTokens)
+}
+
 func (t *promptCacheTracker) BuildClaudeProfile(req *ClaudeRequest, totalInputTokens int) *promptCacheProfile {
 	blocks := flattenClaudeCacheBlocks(req)
 	if len(blocks) == 0 {
 		return nil
 	}
 
+	return buildPromptCacheProfileFromBlocks(blocks, req.Model, totalInputTokens)
+}
+
+func buildPromptCacheProfileFromBlocks(blocks []cacheablePromptBlock, model string, totalInputTokens int) *promptCacheProfile {
 	hasher := sha256.New()
 	breakpoints := make([]promptCacheBreakpoint, 0)
 	cumulativeTokens := 0
@@ -121,7 +139,7 @@ func (t *promptCacheTracker) BuildClaudeProfile(req *ClaudeRequest, totalInputTo
 	return &promptCacheProfile{
 		Breakpoints:      breakpoints,
 		TotalInputTokens: totalInputTokens,
-		Model:            req.Model,
+		Model:            model,
 	}
 }
 
@@ -508,6 +526,164 @@ func computePromptCacheTTLBreakdown(profile *promptCacheProfile, matchedTokens i
 
 func billedClaudeInputTokens(inputTokens int, usage promptCacheUsage) int {
 	return maxInt(inputTokens-usage.CacheCreationInputTokens-usage.CacheReadInputTokens, 0)
+}
+
+func flattenKiroCacheBlocks(payload *KiroPayload) []cacheablePromptBlock {
+	if payload == nil {
+		return nil
+	}
+
+	blocks := make([]cacheablePromptBlock, 0)
+	modelID := payload.ConversationState.CurrentMessage.UserInputMessage.ModelID
+	blocks = append(blocks, cacheablePromptBlock{
+		Value: map[string]interface{}{
+			"kind":  "request_prelude",
+			"model": modelID,
+		},
+		Tokens: estimateApproxTokens(canonicalizeCacheValue(map[string]interface{}{
+			"kind":  "request_prelude",
+			"model": modelID,
+		})),
+	})
+
+	for i, msg := range payload.ConversationState.History {
+		appendKiroHistoryCacheBlocks(&blocks, i, msg)
+	}
+
+	cur := payload.ConversationState.CurrentMessage.UserInputMessage
+	if ctx := cur.UserInputMessageContext; ctx != nil {
+		appendKiroToolListCacheBlocks(&blocks, ctx.Tools)
+	}
+	appendKiroUserMessageCacheBlocks(&blocks, "current", -1, &cur, true)
+
+	return blocks
+}
+
+func appendKiroHistoryCacheBlocks(blocks *[]cacheablePromptBlock, historyIndex int, msg KiroHistoryMessage) {
+	if msg.UserInputMessage != nil {
+		appendKiroUserMessageCacheBlocks(blocks, "history_user", historyIndex, msg.UserInputMessage, true)
+		if ctx := msg.UserInputMessage.UserInputMessageContext; ctx != nil {
+			appendKiroToolListCacheBlocks(blocks, ctx.Tools)
+		}
+		return
+	}
+	if msg.AssistantResponseMessage != nil {
+		appendKiroAssistantCacheBlocks(blocks, "history_assistant", historyIndex, msg.AssistantResponseMessage, true)
+	}
+}
+
+func appendKiroUserMessageCacheBlocks(blocks *[]cacheablePromptBlock, kind string, historyIndex int, msg *KiroUserInputMessage, isMessageEnd bool) {
+	if msg == nil {
+		return
+	}
+
+	ttl := time.Duration(0)
+	if msg.CachePoint != nil {
+		ttl = defaultPromptCacheTTL
+	}
+
+	wrapper := map[string]interface{}{
+		"kind":    kind,
+		"role":    "user",
+		"content": msg.Content,
+	}
+	if historyIndex >= 0 {
+		wrapper["history_index"] = historyIndex
+	}
+	if len(msg.Images) > 0 {
+		wrapper["image_count"] = len(msg.Images)
+	}
+	if ctx := msg.UserInputMessageContext; ctx != nil && len(ctx.ToolResults) > 0 {
+		wrapper["tool_results"] = ctx.ToolResults
+	}
+
+	appendKiroPromptBlock(blocks, wrapper, isMessageEnd, ttl)
+}
+
+func appendKiroAssistantCacheBlocks(blocks *[]cacheablePromptBlock, kind string, historyIndex int, msg *KiroAssistantResponseMessage, isMessageEnd bool) {
+	if msg == nil {
+		return
+	}
+
+	ttl := time.Duration(0)
+	if msg.CachePoint != nil {
+		ttl = defaultPromptCacheTTL
+	}
+
+	toolUses := make([]map[string]interface{}, 0, len(msg.ToolUses))
+	for _, tu := range msg.ToolUses {
+		toolUses = append(toolUses, map[string]interface{}{
+			"tool_use_id": tu.ToolUseID,
+			"name":        tu.Name,
+			"input":       tu.Input,
+		})
+	}
+
+	wrapper := map[string]interface{}{
+		"kind":    kind,
+		"role":    "assistant",
+		"content": msg.Content,
+	}
+	if historyIndex >= 0 {
+		wrapper["history_index"] = historyIndex
+	}
+	if len(toolUses) > 0 {
+		wrapper["tool_uses"] = toolUses
+	}
+
+	appendKiroPromptBlock(blocks, wrapper, isMessageEnd, ttl)
+}
+
+func appendKiroToolListCacheBlocks(blocks *[]cacheablePromptBlock, tools []KiroToolWrapper) {
+	for i, tool := range tools {
+		if tool.CachePoint != nil {
+			appendKiroPromptBlock(blocks, map[string]interface{}{
+				"kind":       "tool_cache_point",
+				"tool_index": i,
+			}, false, defaultPromptCacheTTL)
+			continue
+		}
+		if tool.ToolSpecification == nil {
+			continue
+		}
+		spec := tool.ToolSpecification
+		appendKiroPromptBlock(blocks, map[string]interface{}{
+			"kind":         "tool",
+			"tool_index":   i,
+			"name":         spec.Name,
+			"description":  spec.Description,
+			"input_schema": spec.InputSchema.JSON,
+		}, false, 0)
+	}
+}
+
+func appendKiroPromptBlock(blocks *[]cacheablePromptBlock, wrapper map[string]interface{}, isMessageEnd bool, explicitTTL time.Duration) {
+	fingerprintValue := stripCachePositionKeys(wrapper)
+	canonical := canonicalizeCacheValue(fingerprintValue)
+	*blocks = append(*blocks, cacheablePromptBlock{
+		Value:        fingerprintValue,
+		Tokens:       estimateApproxTokens(canonical),
+		TTL:          explicitTTL,
+		IsMessageEnd: isMessageEnd,
+	})
+}
+
+func buildOpenAIUsageMap(inputTokens, outputTokens int, usage promptCacheUsage, includeCache bool) map[string]interface{} {
+	result := map[string]interface{}{
+		"prompt_tokens":     inputTokens,
+		"completion_tokens": outputTokens,
+		"total_tokens":      inputTokens + outputTokens,
+	}
+	if !includeCache {
+		return result
+	}
+	if usage.CacheCreationInputTokens > 0 {
+		result["cache_creation_input_tokens"] = usage.CacheCreationInputTokens
+	}
+	if usage.CacheReadInputTokens > 0 {
+		result["cache_read_input_tokens"] = usage.CacheReadInputTokens
+	}
+	return result
 }
 
 func buildClaudeUsageMap(inputTokens, outputTokens int, usage promptCacheUsage, includeCache bool) map[string]interface{} {
