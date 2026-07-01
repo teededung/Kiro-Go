@@ -194,3 +194,77 @@ func estimateOpenAIContentTokens(content interface{}) int {
 func estimateOpenAIOutputTokens(content, reasoningContent string, toolUses []KiroToolUse) int {
 	return estimateClaudeOutputTokens(content, reasoningContent, toolUses)
 }
+
+// estimateKiroPayloadInputTokens counts tokens in the upstream Kiro payload after
+// translation and truncation. This is closer to what Kiro actually processes than
+// estimating the raw client request (which may include elided history).
+func estimateKiroPayloadInputTokens(payload *KiroPayload) int {
+	if payload == nil {
+		return 0
+	}
+
+	total := 0
+	for _, entry := range payload.ConversationState.History {
+		total += estimateKiroHistoryMessageTokens(entry)
+	}
+	total += estimateKiroUserInputMessageTokens(payload.ConversationState.CurrentMessage.UserInputMessage)
+	return total
+}
+
+// resolveUpstreamInputEstimate prefers the post-truncate Kiro payload estimate and
+// falls back to the raw client request estimate when the payload is empty.
+func resolveUpstreamInputEstimate(payload *KiroPayload, clientEstimate int) int {
+	if payloadEstimate := estimateKiroPayloadInputTokens(payload); payloadEstimate > 0 {
+		return payloadEstimate
+	}
+	return clientEstimate
+}
+
+func estimateKiroHistoryMessageTokens(entry KiroHistoryMessage) int {
+	total := 0
+	if entry.UserInputMessage != nil {
+		total += estimateKiroUserInputMessageTokens(*entry.UserInputMessage)
+	}
+	if entry.AssistantResponseMessage != nil {
+		msg := entry.AssistantResponseMessage
+		total += estimateApproxTokens(msg.Content)
+		for _, tu := range msg.ToolUses {
+			total += estimateApproxTokens(tu.Name)
+			total += estimateJSONTokens(tu.Input)
+		}
+	}
+	return total
+}
+
+func estimateKiroUserInputMessageTokens(msg KiroUserInputMessage) int {
+	total := estimateApproxTokens(msg.Content)
+	for _, img := range msg.Images {
+		// Base64 image bytes are token-heavy; use serialized size as a coarse proxy.
+		imgTokens := estimateApproxTokens(img.Source.Bytes)
+		if imgTokens <= 0 && img.Format != "" {
+			imgTokens = 1000
+		}
+		total += imgTokens
+	}
+	if msg.UserInputMessageContext != nil {
+		ctx := msg.UserInputMessageContext
+		for _, tool := range ctx.Tools {
+			if tool.CachePoint != nil {
+				continue
+			}
+			if tool.ToolSpecification == nil {
+				continue
+			}
+			total += estimateApproxTokens(tool.ToolSpecification.Name)
+			total += estimateApproxTokens(tool.ToolSpecification.Description)
+			total += estimateJSONTokens(tool.ToolSpecification.InputSchema.JSON)
+		}
+		for _, tr := range ctx.ToolResults {
+			total += estimateApproxTokens(tr.ToolUseID)
+			for _, part := range tr.Content {
+				total += estimateApproxTokens(part.Text)
+			}
+		}
+	}
+	return total
+}

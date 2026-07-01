@@ -104,29 +104,34 @@ func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 	}
 
 	thinkingCfg := config.GetThinkingConfig()
+	requestModel := req.Model
 	actualModel, thinking := ParseModelAndThinking(req.Model, thinkingCfg.Suffix)
+	thinkingBudget := resolveThinkingBudget(thinking, extractOpenAIThinkingBudget(openaiReq))
 	openaiReq.Model = actualModel
 
 	estimatedInputTokens := estimateOpenAIRequestInputTokens(openaiReq)
-	kiroPayload := OpenAIToKiro(openaiReq, thinking)
+	thinkingEffort, _ := thinkingDelivery(actualModel, thinking, extractOpenAIEffort(openaiReq), thinkingBudget)
+	kiroPayload := OpenAIToKiro(openaiReq, thinking, thinkingBudget)
+	upstreamInputEstimate := resolveUpstreamInputEstimate(kiroPayload, estimatedInputTokens)
+	logInfo := newAPIRequestLogInfo(body, requestModel, thinking, thinkingBudget, thinkingEffort, kiroPayload, r)
 
 	apiKeyID := apiKeyIDFromContext(r.Context())
 	respID := generateResponseID()
 
 	if req.Stream {
-		h.handleResponsesStream(w, kiroPayload, actualModel, thinking, estimatedInputTokens,
-			apiKeyID, respID, &req, storedInputCopy, storeResponse)
+		h.handleResponsesStream(w, kiroPayload, actualModel, thinking, upstreamInputEstimate,
+			apiKeyID, respID, &req, storedInputCopy, storeResponse, logInfo)
 		return
 	}
 
-	h.handleResponsesNonStream(w, kiroPayload, actualModel, thinking, estimatedInputTokens,
-		apiKeyID, respID, &req, storedInputCopy, storeResponse)
+	h.handleResponsesNonStream(w, kiroPayload, actualModel, thinking, upstreamInputEstimate,
+		apiKeyID, respID, &req, storedInputCopy, storeResponse, logInfo)
 }
 
 func (h *Handler) handleResponsesNonStream(
 	w http.ResponseWriter, payload *KiroPayload, model string, thinking bool,
 	estimatedInputTokens int, apiKeyID, respID string,
-	req *ResponsesRequest, storedInput json.RawMessage, storeResponse bool,
+	req *ResponsesRequest, storedInput json.RawMessage, storeResponse bool, logInfo apiRequestLogInfo,
 ) {
 	excluded := make(map[string]bool)
 	var lastErr error
@@ -148,7 +153,7 @@ func (h *Handler) handleResponsesNonStream(
 		var toolUses []KiroToolUse
 		var inputTokens, outputTokens int
 		var credits float64
-		var realInputTokens int
+		var usageSource string
 
 		callback := &KiroStreamCallback{
 			OnText: func(text string, isThinking bool) {
@@ -161,9 +166,6 @@ func (h *Handler) handleResponsesNonStream(
 			OnToolUse:  func(tu KiroToolUse) { toolUses = append(toolUses, tu) },
 			OnComplete: func(inTok, outTok int) { inputTokens = inTok; outputTokens = outTok },
 			OnCredits:  func(c float64) { credits = c },
-			OnContextUsage: func(pct float64) {
-				realInputTokens = int(pct * float64(getContextWindowSize(model)) / 100.0)
-			},
 		}
 
 		err := CallKiroAPI(account, payload, callback)
@@ -179,17 +181,14 @@ func (h *Handler) handleResponsesNonStream(
 			reasoningContent = ""
 		}
 
-		if realInputTokens > 0 {
-			inputTokens = realInputTokens
-		} else if inputTokens <= 0 {
-			inputTokens = estimatedInputTokens
-		}
+		inputTokens, usageSource = ResolveStreamInputTokens(callback.Usage, estimatedInputTokens, model)
 		outputTokens = estimateOpenAIOutputTokens(finalContent, reasoningContent, toolUses)
+		h.finalizeSuccessUsageLog(&logInfo, account.ID, model, callback.Usage, inputTokens, outputTokens, usageSource, estimatedInputTokens)
 
 		h.recordSuccessForApiKey(apiKeyID, inputTokens, outputTokens, credits)
 		h.pool.RecordSuccess(account.ID)
 		h.pool.UpdateStats(account.ID, inputTokens+outputTokens, credits)
-		h.recordSuccessLog("responses", model, account.ID, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
+		h.recordSuccessLog("responses", model, account.ID, logInfo, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
 
 		respObj := buildResponsesObject(respID, model, finalContent, toolUses, inputTokens, outputTokens, req)
 		respObj.StoredInput = storedInput
@@ -210,7 +209,7 @@ func (h *Handler) handleResponsesNonStream(
 		h.sendOpenAIError(w, 503, "server_error", "No available accounts")
 		return
 	}
-	h.recordFailureWithDetails("responses", model, "", lastErr)
+	h.recordFailureWithDetails("responses", model, "", logInfo, lastErr)
 	h.sendOpenAIError(w, 500, "server_error", lastErr.Error())
 }
 
@@ -274,7 +273,7 @@ func buildResponsesObject(
 func (h *Handler) handleResponsesStream(
 	w http.ResponseWriter, payload *KiroPayload, model string, thinking bool,
 	estimatedInputTokens int, apiKeyID, respID string,
-	req *ResponsesRequest, storedInput json.RawMessage, storeResponse bool,
+	req *ResponsesRequest, storedInput json.RawMessage, storeResponse bool, logInfo apiRequestLogInfo,
 ) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -341,7 +340,7 @@ func (h *Handler) handleResponsesStream(
 			inputTokens     int
 			outputTokens    int
 			credits         float64
-			realInputTokens int
+			usageSource     string
 		)
 
 		messageItemID := generateOutputItemID("msg")
@@ -465,9 +464,6 @@ func (h *Handler) handleResponsesStream(
 			},
 			OnComplete: func(inTok, outTok int) { inputTokens = inTok; outputTokens = outTok },
 			OnCredits:  func(c float64) { credits = c },
-			OnContextUsage: func(pct float64) {
-				realInputTokens = int(pct * float64(getContextWindowSize(model)) / 100.0)
-			},
 		}
 
 		err := CallKiroAPI(account, payload, callback)
@@ -489,7 +485,7 @@ func (h *Handler) handleResponsesStream(
 					},
 				},
 			})
-			h.recordFailureWithDetails("responses", model, account.ID, err)
+			h.recordFailureWithDetails("responses", model, account.ID, logInfo, err)
 			return
 		}
 
@@ -526,17 +522,14 @@ func (h *Handler) handleResponsesStream(
 			})
 		}
 
-		if realInputTokens > 0 {
-			inputTokens = realInputTokens
-		} else if inputTokens <= 0 {
-			inputTokens = estimatedInputTokens
-		}
+		inputTokens, usageSource = ResolveStreamInputTokens(callback.Usage, estimatedInputTokens, model)
 		outputTokens = estimateOpenAIOutputTokens(finalContent, reasoning, toolUses)
+		h.finalizeSuccessUsageLog(&logInfo, account.ID, model, callback.Usage, inputTokens, outputTokens, usageSource, estimatedInputTokens)
 
 		h.recordSuccessForApiKey(apiKeyID, inputTokens, outputTokens, credits)
 		h.pool.RecordSuccess(account.ID)
 		h.pool.UpdateStats(account.ID, inputTokens+outputTokens, credits)
-		h.recordSuccessLog("responses", model, account.ID, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
+		h.recordSuccessLog("responses", model, account.ID, logInfo, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
 
 		respObj := buildResponsesObject(respID, model, finalContent, toolUses, inputTokens, outputTokens, req)
 		respObj.CreatedAt = createdAt
@@ -572,7 +565,7 @@ func (h *Handler) handleResponsesStream(
 		})
 		return
 	}
-	h.recordFailureWithDetails("responses", model, "", lastErr)
+	h.recordFailureWithDetails("responses", model, "", logInfo, lastErr)
 	send("response.failed", map[string]interface{}{
 		"type": "response.failed",
 		"response": map[string]interface{}{

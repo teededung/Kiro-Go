@@ -9,6 +9,7 @@ import (
 	"kiro-go/logger"
 	"kiro-go/pool"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,19 +22,153 @@ const tokenRefreshSkewSeconds int64 = 120
 
 // RequestLog stores details about a single API request (success or failure).
 type RequestLog struct {
-	Time      int64  `json:"time"`      // Unix timestamp
-	Endpoint  string `json:"endpoint"`  // claude/openai/responses
-	Model     string `json:"model"`     // Requested model
-	AccountID string `json:"accountId"` // Account used
-	Status    string `json:"status"`    // "success" or "error"
-	Error     string `json:"error"`     // Error message (empty on success)
-	ErrorType string `json:"errorType"` // Error category (empty on success)
-	Tokens    int    `json:"tokens"`    // Total tokens (input+output, 0 on failure)
-	Credits   float64 `json:"credits"`  // Credits consumed (0 on failure)
-	Duration  int64  `json:"duration"`  // Request duration in ms
+	ID        uint64  `json:"id,omitempty"`
+	Time      int64   `json:"time"`      // Unix timestamp
+	Endpoint  string  `json:"endpoint"`  // claude/openai/responses
+	Model     string  `json:"model"`     // Requested model
+	AccountID string  `json:"accountId"` // Account used
+	Status    string  `json:"status"`    // "success" or "error"
+	Error     string  `json:"error"`     // Error message (empty on success)
+	ErrorType string  `json:"errorType"` // Error category (empty on success)
+	Tokens    int     `json:"tokens"`    // Total tokens (input+output, 0 on failure)
+	Credits   float64 `json:"credits"`   // Credits consumed (0 on failure)
+	Duration  int64   `json:"duration"`  // Request duration in ms
+	Payload          string `json:"payload,omitempty"`          // Compact client request summary JSON
+	PayloadBytes     int    `json:"payloadBytes,omitempty"`     // Original client body size
+	UpstreamPayload  string `json:"upstreamPayload,omitempty"`  // Compact Kiro upstream summary
+	RequestModel     string `json:"requestModel,omitempty"`     // Client-supplied model (before suffix strip)
+	Thinking         bool   `json:"thinking"`                   // Whether thinking mode was active
+	ThinkingMode     string `json:"thinkingMode,omitempty"`     // native_effort | legacy_xml | off
+	ThinkingBudget   int    `json:"thinkingBudget,omitempty"`   // Legacy max_thinking_length (0 when native effort is used)
+	ThinkingEffort   string `json:"thinkingEffort,omitempty"`   // Native output_config.effort sent upstream
+	InputTokens      int     `json:"inputTokens,omitempty"`
+	OutputTokens     int     `json:"outputTokens,omitempty"`
+	UsageSource      string  `json:"usageSource,omitempty"`      // metadata | metering | estimated | context_usage
+	ContextUsagePct  float64 `json:"contextUsagePct,omitempty"`  // Raw contextUsagePercentage from Kiro when present
+	HistoryMessages  int     `json:"historyMessages,omitempty"`
+	PayloadTruncated bool    `json:"payloadTruncated,omitempty"`
+	HistoryDropped   int     `json:"historyDropped,omitempty"`
+	ContextWarning   string  `json:"contextWarning,omitempty"`
+	SessionID        string  `json:"sessionId,omitempty"`
+	ParentSessionID  string  `json:"parentSessionId,omitempty"`
+	EstimatedInputTokens   int     `json:"estimatedInputTokens,omitempty"`
+	KiroContextTokens      int     `json:"kiroContextTokens,omitempty"`
+	ComputedContextPct     float64 `json:"computedContextPct,omitempty"`
+	UpstreamBytes          int     `json:"upstreamBytes,omitempty"`
+	CachePointTotal        int     `json:"cachePointTotal,omitempty"`
+	ClientCacheBreakpoints int     `json:"clientCacheBreakpoints,omitempty"`
+	ToolCount              int     `json:"toolCount,omitempty"`
+	CompactionRequest      bool    `json:"compactionRequest,omitempty"`
+	PostCompaction         bool    `json:"postCompaction,omitempty"`
 }
 
-const requestLogsMaxSize = 500
+const (
+	requestLogsMaxSize = 500
+)
+
+// apiRequestLogInfo captures request metadata stored in the admin log viewer.
+type apiRequestLogInfo struct {
+	Payload          string
+	PayloadBytes     int
+	UpstreamPayload  string
+	RequestModel     string
+	Thinking         bool
+	ThinkingMode     string
+	ThinkingBudget   int
+	ThinkingEffort   string
+	InputTokens      int
+	OutputTokens     int
+	UsageSource      string
+	ContextUsagePct  float64
+	HistoryMessages  int
+	PayloadTruncated bool
+	HistoryDropped   int
+	ContextWarning   string
+	SessionID        string
+	ParentSessionID  string
+	EstimatedInputTokens   int
+	KiroContextTokens      int
+	ComputedContextPct     float64
+	UpstreamBytes          int
+	CachePointTotal        int
+	ClientCacheBreakpoints int
+	ToolCount              int
+	CompactionRequest      bool
+	PostCompaction         bool
+}
+
+func newAPIRequestLogInfo(body []byte, requestModel string, thinking bool, thinkingBudget int, thinkingEffort string, kiroPayload *KiroPayload, r *http.Request) apiRequestLogInfo {
+	loggedBudget := thinkingBudget
+	if thinking && thinkingEffort != "" {
+		loggedBudget = 0
+	}
+	payloadSummary, payloadBytes := formatRequestPayloadSummaryForLog(body)
+	info := apiRequestLogInfo{
+		Payload:         payloadSummary,
+		PayloadBytes:    payloadBytes,
+		UpstreamPayload: formatKiroPayloadForLog(kiroPayload),
+		RequestModel:    requestModel,
+		Thinking:        thinking,
+		ThinkingMode:    thinkingModeFromPayload(kiroPayload),
+		ThinkingBudget:  loggedBudget,
+		ThinkingEffort:  thinkingEffort,
+	}
+	if kiroPayload != nil {
+		upSummary := buildKiroPayloadLogSummary(kiroPayload)
+		info.HistoryMessages = upSummary.HistoryMessages
+		info.PayloadTruncated = upSummary.PayloadTruncated
+		info.HistoryDropped = upSummary.HistoryDropped
+		info.UpstreamBytes = upSummary.UpstreamBytes
+		info.CachePointTotal = upSummary.CachePoints.Total
+		info.ToolCount = upSummary.ToolCount
+	}
+	if payloadSummary != "" {
+		var clientSummary clientPayloadLogSummary
+		if err := json.Unmarshal([]byte(payloadSummary), &clientSummary); err == nil {
+			info.ClientCacheBreakpoints = clientSummary.CacheBreakpoints.Total
+		}
+	}
+	info.SessionID = clientSessionIDFromRequest(r)
+	info.ParentSessionID = clientParentSessionIDFromRequest(r)
+	return info
+}
+
+func (h *Handler) annotateCompactionLog(logInfo *apiRequestLogInfo) {
+	if h == nil || logInfo == nil || h.compactionTracker == nil {
+		return
+	}
+	logInfo.CompactionRequest, logInfo.PostCompaction = h.compactionTracker.classify(
+		logInfo.SessionID,
+		logInfo.Payload,
+		logInfo.HistoryMessages,
+	)
+}
+
+func (h *Handler) finalizeSuccessUsageLog(logInfo *apiRequestLogInfo, accountID string, model string, usage StreamUsageSnapshot, inputTokens, outputTokens int, usageSource string, estimatedInputTokens int) {
+	if logInfo == nil {
+		return
+	}
+	logInfo.InputTokens = inputTokens
+	logInfo.OutputTokens = outputTokens
+	logInfo.UsageSource = usageSource
+	logInfo.EstimatedInputTokens = estimatedInputTokens
+	if usage.HasContextUsage {
+		logInfo.ContextUsagePct = usage.ContextUsagePct
+		logInfo.KiroContextTokens = inputTokensFromContextUsage(usage.ContextUsagePct, model)
+	}
+	window := getContextWindowSize(model)
+	displayPct := contextPercent(inputTokens, window)
+	logInfo.ComputedContextPct = displayPct
+	logInfo.ContextWarning = h.usageBaselines.detectDrop(
+		accountID,
+		logInfo.RequestModel,
+		logInfo.SessionID,
+		inputTokens,
+		logInfo.HistoryMessages,
+		displayPct,
+		window,
+	)
+}
 
 // Handler HTTP 处理器
 type Handler struct {
@@ -55,8 +190,11 @@ type Handler struct {
 	promptCache     *promptCacheTracker
 	tokenRefreshMu  sync.Mutex
 	// 请求日志 (环形缓冲区，包含成功和失败)
-	requestLogs   []RequestLog
-	requestLogsMu sync.RWMutex
+	requestLogs    []RequestLog
+	requestLogsMu  sync.RWMutex
+	nextRequestLogID uint64
+	usageBaselines     *usageBaselineTracker
+	compactionTracker  *compactionTracker
 }
 
 type thinkingStreamSource int
@@ -243,7 +381,9 @@ func NewHandler() *Handler {
 		startTime:       time.Now().Unix(),
 		stopRefresh:     make(chan struct{}),
 		stopStatsSaver:  make(chan struct{}),
-		promptCache:     newPromptCacheTracker(defaultPromptCacheTTL),
+		promptCache:      newPromptCacheTracker(defaultPromptCacheTTL),
+		usageBaselines:    newUsageBaselineTracker(),
+		compactionTracker: newCompactionTracker(),
 	}
 	// 启动后台刷新
 	go h.backgroundRefresh()
@@ -824,7 +964,9 @@ func (h *Handler) handleClaudeMessagesInternal(w http.ResponseWriter, r *http.Re
 
 	// 解析模型和 thinking 模式
 	thinkingCfg := config.GetThinkingConfig()
+	requestModel := req.Model
 	actualModel, thinking := resolveClaudeThinkingMode(req.Model, req.Thinking, thinkingCfg.Suffix)
+	thinkingBudget := resolveThinkingBudget(thinking, claudeThinkingBudget(thinking, req.Thinking))
 	req.Model = actualModel
 	effectiveReq := cloneClaudeRequestForThinking(&req, thinking)
 	thinkingResponseOpts := resolveClaudeThinkingResponseOptions(req.Thinking, thinkingCfg.ClaudeFormat)
@@ -832,19 +974,22 @@ func (h *Handler) handleClaudeMessagesInternal(w http.ResponseWriter, r *http.Re
 	cacheProfile := h.promptCache.BuildClaudeProfile(effectiveReq, estimatedInputTokens)
 
 	// 转换请求
-	kiroPayload := ClaudeToKiro(&req, thinking)
+	thinkingEffort, _ := thinkingDelivery(actualModel, thinking, extractClaudeEffort(&req), thinkingBudget)
+	kiroPayload := ClaudeToKiro(&req, thinking, thinkingBudget)
+	upstreamInputEstimate := resolveUpstreamInputEstimate(kiroPayload, estimatedInputTokens)
+	logInfo := newAPIRequestLogInfo(body, requestModel, thinking, thinkingBudget, thinkingEffort, kiroPayload, r)
 
 	// Stream or non-stream
 	apiKeyID := apiKeyIDFromContext(r.Context())
 	if req.Stream {
-		h.handleClaudeStream(w, kiroPayload, req.Model, thinking, thinkingResponseOpts, estimatedInputTokens, cacheProfile, apiKeyID)
+		h.handleClaudeStream(w, kiroPayload, req.Model, thinking, thinkingResponseOpts, upstreamInputEstimate, cacheProfile, apiKeyID, logInfo)
 	} else {
-		h.handleClaudeNonStream(w, kiroPayload, req.Model, thinking, thinkingResponseOpts, estimatedInputTokens, cacheProfile, apiKeyID)
+		h.handleClaudeNonStream(w, kiroPayload, req.Model, thinking, thinkingResponseOpts, upstreamInputEstimate, cacheProfile, apiKeyID, logInfo)
 	}
 }
 
 // handleClaudeStream Claude 流式响应
-func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, thinkingOpts claudeThinkingResponseOptions, estimatedInputTokens int, cacheProfile *promptCacheProfile, apiKeyID string) {
+func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, thinkingOpts claudeThinkingResponseOptions, estimatedInputTokens int, cacheProfile *promptCacheProfile, apiKeyID string, logInfo apiRequestLogInfo) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -902,7 +1047,7 @@ func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload
 
 		var inputTokens, outputTokens int
 		var credits float64
-		var realInputTokens int
+		var usageSource string
 		var toolUses []KiroToolUse
 		var nextContentIndex int
 		var rawContentBuilder strings.Builder
@@ -1210,9 +1355,6 @@ func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload
 			OnCredits: func(c float64) {
 				credits = c
 			},
-			OnContextUsage: func(pct float64) {
-				realInputTokens = int(pct * float64(getContextWindowSize(model)) / 100.0)
-			},
 		}
 
 		err := CallKiroAPI(account, payload, callback)
@@ -1223,7 +1365,7 @@ func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload
 			if !messageStarted {
 				continue
 			}
-			h.recordFailureWithDetails("claude", model, account.ID, err)
+			h.recordFailureWithDetails("claude", model, account.ID, logInfo, err)
 			h.sendSSE(w, flusher, "error", map[string]interface{}{
 				"type":  "error",
 				"error": map[string]string{"type": "api_error", "message": err.Error()},
@@ -1237,11 +1379,7 @@ func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload
 		}
 		closeActiveBlock()
 
-		if realInputTokens > 0 {
-			inputTokens = realInputTokens
-		} else if inputTokens <= 0 {
-			inputTokens = estimatedInputTokens
-		}
+		inputTokens, usageSource = ResolveStreamInputTokens(callback.Usage, estimatedInputTokens, model)
 		outputContent, extractedReasoning := extractThinkingFromContent(rawContentBuilder.String())
 		thinkingOutput := rawThinkingBuilder.String()
 		if thinking && thinkingOutput == "" && extractedReasoning != "" {
@@ -1251,12 +1389,13 @@ func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload
 			thinkingOutput = ""
 		}
 		outputTokens = estimateClaudeOutputTokens(outputContent, thinkingOutput, toolUses)
+		h.finalizeSuccessUsageLog(&logInfo, account.ID, model, callback.Usage, inputTokens, outputTokens, usageSource, estimatedInputTokens)
 
 		h.recordSuccessForApiKey(apiKeyID, inputTokens, outputTokens, credits)
 		h.pool.RecordSuccess(account.ID)
 		h.pool.UpdateStats(account.ID, inputTokens+outputTokens, credits)
 		h.promptCache.Update(account.ID, cacheProfile)
-		h.recordSuccessLog("claude", model, account.ID, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
+		h.recordSuccessLog("claude", model, account.ID, logInfo, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
 
 		stopReason := "end_turn"
 		if len(toolUses) > 0 {
@@ -1283,7 +1422,7 @@ func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload
 		return
 	}
 
-	h.recordFailureWithDetails("claude", model, "", lastErr)
+	h.recordFailureWithDetails("claude", model, "", logInfo, lastErr)
 	h.sendClaudeError(w, 500, "api_error", lastErr.Error())
 }
 
@@ -1356,7 +1495,7 @@ func (h *Handler) recordSuccessForApiKey(apiKeyID string, inputTokens, outputTok
 }
 
 // recordFailureWithDetails records a failure and stores it in the request logs.
-func (h *Handler) recordFailureWithDetails(endpoint, model, accountID string, err error) {
+func (h *Handler) recordFailureWithDetails(endpoint, model, accountID string, logInfo apiRequestLogInfo, err error) {
 	atomic.AddInt64(&h.totalRequests, 1)
 	atomic.AddInt64(&h.failedRequests, 1)
 
@@ -1364,33 +1503,71 @@ func (h *Handler) recordFailureWithDetails(endpoint, model, accountID string, er
 		return
 	}
 
-	errMsg := err.Error()
+	errMsg := truncateLogError(err.Error())
 	errType := classifyError(errMsg)
 
 	entry := RequestLog{
-		Time:      time.Now().Unix(),
-		Endpoint:  endpoint,
-		Model:     model,
-		AccountID: accountID,
-		Status:    "error",
-		Error:     errMsg,
-		ErrorType: errType,
+		Time:           time.Now().Unix(),
+		Endpoint:       endpoint,
+		Model:          model,
+		AccountID:      accountID,
+		Status:         "error",
+		Error:          errMsg,
+		ErrorType:      errType,
+		Payload:         logInfo.Payload,
+		PayloadBytes:    logInfo.PayloadBytes,
+		UpstreamPayload: logInfo.UpstreamPayload,
+		RequestModel:    logInfo.RequestModel,
+		Thinking:        logInfo.Thinking,
+		ThinkingMode:    logInfo.ThinkingMode,
+		ThinkingBudget:  logInfo.ThinkingBudget,
+		ThinkingEffort:  logInfo.ThinkingEffort,
+		SessionID:       logInfo.SessionID,
+		ParentSessionID: logInfo.ParentSessionID,
 	}
 
 	h.appendRequestLog(entry)
 }
 
 // recordSuccessLog records a successful request in the request logs.
-func (h *Handler) recordSuccessLog(endpoint, model, accountID string, tokens int, credits float64, durationMs int64) {
+func (h *Handler) recordSuccessLog(endpoint, model, accountID string, logInfo apiRequestLogInfo, tokens int, credits float64, durationMs int64) {
+	h.annotateCompactionLog(&logInfo)
 	entry := RequestLog{
-		Time:      time.Now().Unix(),
-		Endpoint:  endpoint,
-		Model:     model,
-		AccountID: accountID,
-		Status:    "success",
-		Tokens:    tokens,
-		Credits:   credits,
-		Duration:  durationMs,
+		Time:            time.Now().Unix(),
+		Endpoint:        endpoint,
+		Model:           model,
+		AccountID:       accountID,
+		Status:          "success",
+		Tokens:          tokens,
+		Credits:         credits,
+		Duration:        durationMs,
+		Payload:         logInfo.Payload,
+		PayloadBytes:    logInfo.PayloadBytes,
+		UpstreamPayload: logInfo.UpstreamPayload,
+		RequestModel:    logInfo.RequestModel,
+		Thinking:        logInfo.Thinking,
+		ThinkingMode:    logInfo.ThinkingMode,
+		ThinkingBudget:  logInfo.ThinkingBudget,
+		ThinkingEffort:  logInfo.ThinkingEffort,
+		InputTokens:     logInfo.InputTokens,
+		OutputTokens:    logInfo.OutputTokens,
+		UsageSource:     logInfo.UsageSource,
+		ContextUsagePct: logInfo.ContextUsagePct,
+		HistoryMessages: logInfo.HistoryMessages,
+		PayloadTruncated: logInfo.PayloadTruncated,
+		HistoryDropped:  logInfo.HistoryDropped,
+		ContextWarning:  logInfo.ContextWarning,
+		SessionID:       logInfo.SessionID,
+		ParentSessionID: logInfo.ParentSessionID,
+		EstimatedInputTokens:   logInfo.EstimatedInputTokens,
+		KiroContextTokens:      logInfo.KiroContextTokens,
+		ComputedContextPct:     logInfo.ComputedContextPct,
+		UpstreamBytes:          logInfo.UpstreamBytes,
+		CachePointTotal:        logInfo.CachePointTotal,
+		ClientCacheBreakpoints: logInfo.ClientCacheBreakpoints,
+		ToolCount:              logInfo.ToolCount,
+		CompactionRequest:      logInfo.CompactionRequest,
+		PostCompaction:         logInfo.PostCompaction,
 	}
 
 	h.appendRequestLog(entry)
@@ -1404,6 +1581,7 @@ func (h *Handler) appendRequestLog(entry RequestLog) {
 	if len(h.requestLogs) >= requestLogsMaxSize {
 		h.requestLogs = h.requestLogs[1:]
 	}
+	entry.ID = atomic.AddUint64(&h.nextRequestLogID, 1)
 	h.requestLogs = append(h.requestLogs, entry)
 	h.requestLogsMu.Unlock()
 }
@@ -1426,7 +1604,7 @@ func classifyError(msg string) string {
 	}
 }
 
-// getRequestLogs returns a copy of request logs (newest first).
+// getRequestLogs returns lightweight log rows for the admin list (newest first).
 func (h *Handler) getRequestLogs() []RequestLog {
 	h.requestLogsMu.RLock()
 	defer h.requestLogsMu.RUnlock()
@@ -1435,13 +1613,27 @@ func (h *Handler) getRequestLogs() []RequestLog {
 	}
 	result := make([]RequestLog, len(h.requestLogs))
 	for i, e := range h.requestLogs {
-		result[len(h.requestLogs)-1-i] = e
+		result[len(h.requestLogs)-1-i] = requestLogForAPI(e)
 	}
 	return result
 }
 
+func (h *Handler) getRequestLogByID(id uint64) (RequestLog, bool) {
+	if id == 0 {
+		return RequestLog{}, false
+	}
+	h.requestLogsMu.RLock()
+	defer h.requestLogsMu.RUnlock()
+	for i := len(h.requestLogs) - 1; i >= 0; i-- {
+		if h.requestLogs[i].ID == id {
+			return h.requestLogs[i], true
+		}
+	}
+	return RequestLog{}, false
+}
+
 // handleClaudeNonStream Claude 非流式响应
-func (h *Handler) handleClaudeNonStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, thinkingOpts claudeThinkingResponseOptions, estimatedInputTokens int, cacheProfile *promptCacheProfile, apiKeyID string) {
+func (h *Handler) handleClaudeNonStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, thinkingOpts claudeThinkingResponseOptions, estimatedInputTokens int, cacheProfile *promptCacheProfile, apiKeyID string, logInfo apiRequestLogInfo) {
 	excluded := make(map[string]bool)
 	var lastErr error
 	reqStart := time.Now()
@@ -1464,7 +1656,7 @@ func (h *Handler) handleClaudeNonStream(w http.ResponseWriter, payload *KiroPayl
 		var toolUses []KiroToolUse
 		var inputTokens, outputTokens int
 		var credits float64
-		var realInputTokens int
+		var usageSource string
 
 		callback := &KiroStreamCallback{
 			OnText: func(text string, isThinking bool) {
@@ -1483,9 +1675,6 @@ func (h *Handler) handleClaudeNonStream(w http.ResponseWriter, payload *KiroPayl
 			},
 			OnCredits: func(c float64) {
 				credits = c
-			},
-			OnContextUsage: func(pct float64) {
-				realInputTokens = int(pct * float64(getContextWindowSize(model)) / 100.0)
 			},
 		}
 
@@ -1507,18 +1696,15 @@ func (h *Handler) handleClaudeNonStream(w http.ResponseWriter, payload *KiroPayl
 			rawThinkingContent = ""
 		}
 
-		if realInputTokens > 0 {
-			inputTokens = realInputTokens
-		} else if inputTokens <= 0 {
-			inputTokens = estimatedInputTokens
-		}
+		inputTokens, usageSource = ResolveStreamInputTokens(callback.Usage, estimatedInputTokens, model)
 		outputTokens = estimateClaudeOutputTokens(finalContent, rawThinkingContent, toolUses)
+		h.finalizeSuccessUsageLog(&logInfo, account.ID, model, callback.Usage, inputTokens, outputTokens, usageSource, estimatedInputTokens)
 
 		h.recordSuccessForApiKey(apiKeyID, inputTokens, outputTokens, credits)
 		h.pool.RecordSuccess(account.ID)
 		h.pool.UpdateStats(account.ID, inputTokens+outputTokens, credits)
 		h.promptCache.Update(account.ID, cacheProfile)
-		h.recordSuccessLog("claude", model, account.ID, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
+		h.recordSuccessLog("claude", model, account.ID, logInfo, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
 
 		responseThinkingContent := rawThinkingContent
 		includeEmptyThinkingBlock := thinking && thinkingOpts.OmitDisplay && rawThinkingContent != ""
@@ -1558,7 +1744,7 @@ func (h *Handler) handleClaudeNonStream(w http.ResponseWriter, payload *KiroPayl
 		return
 	}
 
-	h.recordFailureWithDetails("claude", model, "", lastErr)
+	h.recordFailureWithDetails("claude", model, "", logInfo, lastErr)
 	h.sendClaudeError(w, 500, "api_error", lastErr.Error())
 }
 
@@ -1599,22 +1785,27 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 
 	// 解析模型和 thinking 模式
 	thinkingCfg := config.GetThinkingConfig()
+	requestModel := req.Model
 	actualModel, thinking := ParseModelAndThinking(req.Model, thinkingCfg.Suffix)
+	thinkingBudget := resolveThinkingBudget(thinking, extractOpenAIThinkingBudget(&req))
 	req.Model = actualModel
 	estimatedInputTokens := estimateOpenAIRequestInputTokens(&req)
 
-	kiroPayload := OpenAIToKiro(&req, thinking)
+	thinkingEffort, _ := thinkingDelivery(actualModel, thinking, extractOpenAIEffort(&req), thinkingBudget)
+	kiroPayload := OpenAIToKiro(&req, thinking, thinkingBudget)
+	upstreamInputEstimate := resolveUpstreamInputEstimate(kiroPayload, estimatedInputTokens)
+	logInfo := newAPIRequestLogInfo(body, requestModel, thinking, thinkingBudget, thinkingEffort, kiroPayload, r)
 
 	apiKeyID := apiKeyIDFromContext(r.Context())
 	if req.Stream {
-		h.handleOpenAIStream(w, kiroPayload, req.Model, thinking, estimatedInputTokens, apiKeyID)
+		h.handleOpenAIStream(w, kiroPayload, req.Model, thinking, upstreamInputEstimate, apiKeyID, logInfo)
 	} else {
-		h.handleOpenAINonStream(w, kiroPayload, req.Model, thinking, estimatedInputTokens, apiKeyID)
+		h.handleOpenAINonStream(w, kiroPayload, req.Model, thinking, upstreamInputEstimate, apiKeyID, logInfo)
 	}
 }
 
 // handleOpenAIStream OpenAI 流式响应
-func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, apiKeyID string) {
+func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, apiKeyID string, logInfo apiRequestLogInfo) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -1649,7 +1840,7 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 		var toolCallIndex int
 		var inputTokens, outputTokens int
 		var credits float64
-		var realInputTokens int
+		var usageSource string
 		var rawContentBuilder strings.Builder
 		var rawReasoningBuilder strings.Builder
 		var textBuffer string
@@ -1921,9 +2112,6 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 			OnCredits: func(c float64) {
 				credits = c
 			},
-			OnContextUsage: func(pct float64) {
-				realInputTokens = int(pct * float64(getContextWindowSize(model)) / 100.0)
-			},
 		}
 
 		err := CallKiroAPI(account, payload, callback)
@@ -1934,7 +2122,7 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 			if !responseStarted {
 				continue
 			}
-			h.recordFailureWithDetails("openai", model, account.ID, err)
+			h.recordFailureWithDetails("openai", model, account.ID, logInfo, err)
 			return
 		}
 
@@ -1943,11 +2131,7 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 			sendChunk("", 3)
 		}
 
-		if realInputTokens > 0 {
-			inputTokens = realInputTokens
-		} else if inputTokens <= 0 {
-			inputTokens = estimatedInputTokens
-		}
+		inputTokens, usageSource = ResolveStreamInputTokens(callback.Usage, estimatedInputTokens, model)
 		outputContent, extractedReasoning := extractThinkingFromContent(rawContentBuilder.String())
 		reasoningOutput := rawReasoningBuilder.String()
 		if thinking && reasoningOutput == "" && extractedReasoning != "" {
@@ -1961,11 +2145,12 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 			outputTokens += estimateApproxTokens(tc.Function.Name)
 			outputTokens += estimateApproxTokens(tc.Function.Arguments)
 		}
+		h.finalizeSuccessUsageLog(&logInfo, account.ID, model, callback.Usage, inputTokens, outputTokens, usageSource, estimatedInputTokens)
 
 		h.recordSuccessForApiKey(apiKeyID, inputTokens, outputTokens, credits)
 		h.pool.RecordSuccess(account.ID)
 		h.pool.UpdateStats(account.ID, inputTokens+outputTokens, credits)
-		h.recordSuccessLog("openai", model, account.ID, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
+		h.recordSuccessLog("openai", model, account.ID, logInfo, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
 
 		finishReason := "stop"
 		if len(toolCalls) > 0 {
@@ -2000,12 +2185,12 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 		return
 	}
 
-	h.recordFailureWithDetails("openai", model, "", lastErr)
+	h.recordFailureWithDetails("openai", model, "", logInfo, lastErr)
 	h.sendOpenAIError(w, 500, "server_error", lastErr.Error())
 }
 
 // handleOpenAINonStream OpenAI 非流式响应
-func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, apiKeyID string) {
+func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayload, model string, thinking bool, estimatedInputTokens int, apiKeyID string, logInfo apiRequestLogInfo) {
 	excluded := make(map[string]bool)
 	var lastErr error
 	reqStart := time.Now()
@@ -2027,7 +2212,7 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 		var toolUses []KiroToolUse
 		var inputTokens, outputTokens int
 		var credits float64
-		var realInputTokens int
+		var usageSource string
 
 		callback := &KiroStreamCallback{
 			OnText: func(text string, isThinking bool) {
@@ -2040,9 +2225,6 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 			OnToolUse:  func(tu KiroToolUse) { toolUses = append(toolUses, tu) },
 			OnComplete: func(inTok, outTok int) { inputTokens = inTok; outputTokens = outTok },
 			OnCredits:  func(c float64) { credits = c },
-			OnContextUsage: func(pct float64) {
-				realInputTokens = int(pct * float64(getContextWindowSize(model)) / 100.0)
-			},
 		}
 
 		err := CallKiroAPI(account, payload, callback)
@@ -2060,17 +2242,14 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 			reasoningContent = ""
 		}
 
-		if realInputTokens > 0 {
-			inputTokens = realInputTokens
-		} else if inputTokens <= 0 {
-			inputTokens = estimatedInputTokens
-		}
+		inputTokens, usageSource = ResolveStreamInputTokens(callback.Usage, estimatedInputTokens, model)
 		outputTokens = estimateOpenAIOutputTokens(finalContent, reasoningContent, toolUses)
+		h.finalizeSuccessUsageLog(&logInfo, account.ID, model, callback.Usage, inputTokens, outputTokens, usageSource, estimatedInputTokens)
 
 		h.recordSuccessForApiKey(apiKeyID, inputTokens, outputTokens, credits)
 		h.pool.RecordSuccess(account.ID)
 		h.pool.UpdateStats(account.ID, inputTokens+outputTokens, credits)
-		h.recordSuccessLog("openai", model, account.ID, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
+		h.recordSuccessLog("openai", model, account.ID, logInfo, inputTokens+outputTokens, credits, time.Since(reqStart).Milliseconds())
 
 		thinkingFormat := config.GetThinkingConfig().OpenAIFormat
 		resp := KiroToOpenAIResponseWithReasoning(finalContent, reasoningContent, toolUses, inputTokens, outputTokens, model, thinkingFormat)
@@ -2084,7 +2263,7 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 		return
 	}
 
-	h.recordFailureWithDetails("openai", model, "", lastErr)
+	h.recordFailureWithDetails("openai", model, "", logInfo, lastErr)
 	h.sendOpenAIError(w, 500, "server_error", lastErr.Error())
 }
 
@@ -2227,6 +2406,8 @@ func (h *Handler) handleAdminAPI(w http.ResponseWriter, r *http.Request) {
 		h.apiResetStats(w, r)
 	case path == "/logs" && r.Method == "GET":
 		h.apiGetLogs(w, r)
+	case strings.HasPrefix(path, "/logs/") && r.Method == "GET":
+		h.apiGetLogDetail(w, r, strings.TrimPrefix(path, "/logs/"))
 	case path == "/logs" && r.Method == "DELETE":
 		h.apiClearLogs(w, r)
 	case path == "/generate-machine-id" && r.Method == "GET":
@@ -3118,6 +3299,22 @@ func (h *Handler) apiGetLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) apiGetLogDetail(w http.ResponseWriter, r *http.Request, idStr string) {
+	id, err := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
+	if err != nil || id == 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid log id"})
+		return
+	}
+	entry, ok := h.getRequestLogByID(id)
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "log not found"})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"log": entry})
+}
+
 func (h *Handler) apiClearLogs(w http.ResponseWriter, r *http.Request) {
 	h.requestLogsMu.Lock()
 	h.requestLogs = h.requestLogs[:0]
@@ -3165,6 +3362,7 @@ func (h *Handler) apiTestAccount(w http.ResponseWriter, r *http.Request, id stri
 	// Build a minimal chat payload
 	thinkingCfg := config.GetThinkingConfig()
 	actualModel, thinking := ParseModelAndThinking(req.Model, thinkingCfg.Suffix)
+	thinkingBudget := resolveThinkingBudget(thinking, 0)
 
 	openaiReq := &OpenAIRequest{
 		Model:     actualModel,
@@ -3172,7 +3370,7 @@ func (h *Handler) apiTestAccount(w http.ResponseWriter, r *http.Request, id stri
 		MaxTokens: 5,
 		Stream:    false,
 	}
-	kiroPayload := OpenAIToKiro(openaiReq, thinking)
+	kiroPayload := OpenAIToKiro(openaiReq, thinking, thinkingBudget)
 
 	var content string
 	callback := &KiroStreamCallback{

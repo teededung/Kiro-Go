@@ -706,6 +706,169 @@
     return id.slice(0, 8);
   }
 
+  function logEntryKey(entry) {
+    return String(entry.id || [entry.time, entry.endpoint, entry.model || '', entry.requestModel || '', entry.sessionId || ''].join('|'));
+  }
+
+  function logSessionLabel(entry) {
+    const id = entry.sessionId || '';
+    if (!id) return '<span class="text-muted">-</span>';
+    const short = id.length > 14 ? id.slice(0, 14) + '…' : id;
+    let html = '<span title="' + escapeAttr(id) + '">' + escapeHtml(short) + '</span>';
+    if (entry.parentSessionId) {
+      const parent = entry.parentSessionId.length > 10 ? entry.parentSessionId.slice(0, 10) + '…' : entry.parentSessionId;
+      html += '<br><span class="text-muted" title="' + escapeAttr(entry.parentSessionId) + '">↳ ' + escapeHtml(parent) + '</span>';
+    }
+    return html;
+  }
+
+  function logModelLabel(entry) {
+    const resolved = entry.model || '-';
+    const requested = entry.requestModel || '';
+    if (requested && requested !== resolved) {
+      return requested + ' → ' + resolved;
+    }
+    return resolved;
+  }
+
+  function logThinkingModeLabel(mode) {
+    if (mode === 'native_effort') return t('logs.thinkingModeNative');
+    if (mode === 'legacy_xml') return t('logs.thinkingModeLegacy');
+    return '';
+  }
+
+  function logContextCell(entry) {
+    if (!entry.inputTokens) {
+      return '<span class="text-muted">-</span>';
+    }
+    const pct = entry.computedContextPct > 0
+      ? entry.computedContextPct.toFixed(1)
+      : (entry.inputTokens / 1000000 * 100).toFixed(1);
+    let html = '<span>' + formatNum(entry.inputTokens) + ' <span class="text-muted">(' + pct + '%)</span></span>';
+    if (entry.usageSource) {
+      html += '<br><span class="text-muted">' + escapeHtml(entry.usageSource) + '</span>';
+    }
+    if (entry.estimatedInputTokens > 0 && entry.estimatedInputTokens !== entry.inputTokens) {
+      html += '<br><span class="text-muted">' + escapeHtml(t('logs.estimated')) + ' ' +
+        formatNum(entry.estimatedInputTokens) + '</span>';
+    }
+    if (entry.kiroContextTokens > 0 && entry.kiroContextTokens !== entry.inputTokens) {
+      html += '<br><span class="text-muted">' + escapeHtml(t('logs.kiroTokens')) + ' ' +
+        formatNum(entry.kiroContextTokens) + '</span>';
+    }
+    if (entry.contextUsagePct > 0) {
+      html += '<br><span class="text-muted">kiro ' + entry.contextUsagePct.toFixed(1) + '%</span>';
+    }
+    if (entry.upstreamBytes > 0) {
+      html += '<br><span class="text-muted">' + escapeHtml(t('logs.upstream')) + ' ' +
+        formatNum(Math.round(entry.upstreamBytes / 1024)) + 'KB</span>';
+    }
+    if (entry.historyMessages > 0) {
+      html += '<br><span class="text-muted">hist ' + entry.historyMessages + '</span>';
+    }
+    if (entry.cachePointTotal > 0 || entry.clientCacheBreakpoints > 0) {
+      html += '<br><span class="text-muted">' + escapeHtml(t('logs.cache')) + ' ' +
+        (entry.cachePointTotal || 0) + '/' + (entry.clientCacheBreakpoints || 0) + '</span>';
+    }
+    if (entry.compactionRequest) {
+      html += '<br><span class="log-warning">' + escapeHtml(t('logs.compactionRequest')) + '</span>';
+    }
+    if (entry.postCompaction) {
+      html += '<br><span class="text-muted">' + escapeHtml(t('logs.postCompaction')) + '</span>';
+    }
+    if (entry.payloadTruncated) {
+      html += '<br><span class="log-warning">' + escapeHtml(t('logs.payloadTruncated')) +
+        (entry.historyDropped ? ' -' + entry.historyDropped : '') + '</span>';
+    }
+    if (entry.contextWarning) {
+      html += '<br><span class="log-warning" title="' + escapeAttr(entry.contextWarning) + '">' +
+        escapeHtml(t('logs.contextWarning')) + '</span>';
+    }
+    return html;
+  }
+
+  function logThinkingCell(entry) {
+    if (!entry.thinking) {
+      return '<span class="log-thinking log-thinking--off">' + escapeHtml(t('logs.thinkingOff')) + '</span>';
+    }
+    const detail = entry.thinkingEffort
+      ? entry.thinkingEffort
+      : (entry.thinkingBudget ? formatNum(entry.thinkingBudget) : '-');
+    const mode = logThinkingModeLabel(entry.thinkingMode);
+    return '<span class="log-thinking log-thinking--on">' + escapeHtml(t('logs.thinkingOn')) + '</span> ' +
+      '<span class="text-muted">' + escapeHtml(detail) + '</span>' +
+      (mode ? ' <span class="text-muted">(' + escapeHtml(mode) + ')</span>' : '');
+  }
+
+  function findLogEntry(key) {
+    return logsCache.find(l => logEntryKey(l) === key);
+  }
+
+  async function showLogPayloadView(entry, tab) {
+    if (!entry || !entry.id) return;
+    let detail = entry;
+    try {
+      const res = await api('/logs/' + entry.id);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.log) detail = data.log;
+      }
+    } catch (e) {
+      // use cached row
+    }
+    if (!detail.payload && !detail.upstreamPayload) return;
+    const activeTab = tab || (detail.payload ? 'client' : 'upstream');
+    const title = $('apiViewTitle');
+    const body = $('apiViewBody');
+    const thinkingMeta = detail.thinking
+      ? (t('logs.thinkingOn') + (detail.thinkingEffort ? ' ' + detail.thinkingEffort : (detail.thinkingBudget ? ' ' + detail.thinkingBudget : '')) +
+        (detail.thinkingMode ? ' · ' + logThinkingModeLabel(detail.thinkingMode) : ''))
+      : t('logs.thinkingOff');
+    const metaParts = [
+      formatLogTime(detail.time),
+      logModelLabel(detail),
+      thinkingMeta,
+      detail.payloadBytes ? (t('logs.clientBytes') + ' ' + formatNum(detail.payloadBytes)) : '',
+      detail.upstreamBytes ? (t('logs.upstream') + ' ' + formatNum(Math.round(detail.upstreamBytes / 1024)) + 'KB') : '',
+      detail.sessionId ? (t('logs.session') + ' ' + detail.sessionId.slice(-12)) : '',
+      detail.inputTokens ? (formatNum(detail.inputTokens) + ' tok') : '',
+      (detail.cachePointTotal > 0 || detail.clientCacheBreakpoints > 0)
+        ? (t('logs.cache') + ' ' + (detail.cachePointTotal || 0) + '/' + (detail.clientCacheBreakpoints || 0))
+        : ''
+    ];
+    const meta = metaParts.filter(Boolean).join(' · ');
+    const hasClient = !!detail.payload;
+    const hasUpstream = !!detail.upstreamPayload;
+    const currentText = activeTab === 'upstream' ? (detail.upstreamPayload || '') : (detail.payload || '');
+    title.textContent = t('logs.payloadTitle');
+    body.innerHTML =
+      '<div class="api-view-toolbar">' +
+      '<span class="api-view-count">' + escapeHtml(meta) + '</span>' +
+      '<div class="log-payload-tabs">' +
+      (hasClient ? '<button type="button" class="btn btn-outline btn-sm log-payload-tab' + (activeTab === 'client' ? ' is-active' : '') + '" data-log-tab="client">' + escapeHtml(t('logs.payloadClient')) + '</button>' : '') +
+      (hasUpstream ? '<button type="button" class="btn btn-outline btn-sm log-payload-tab' + (activeTab === 'upstream' ? ' is-active' : '') + '" data-log-tab="upstream">' + escapeHtml(t('logs.payloadUpstream')) + '</button>' : '') +
+      '</div>' +
+      '<button type="button" class="btn btn-outline btn-sm" id="logPayloadCopyBtn">' +
+      '<i class="fa-solid fa-copy"></i> ' + escapeHtml(t('logs.copyPayload')) + '</button>' +
+      '</div>' +
+      '<pre class="log-payload-pre">' + escapeHtml(currentText) + '</pre>';
+    openDialog('apiViewModal');
+    body.querySelectorAll('.log-payload-tab').forEach(btn => {
+      btn.addEventListener('click', () => showLogPayloadView(detail, btn.getAttribute('data-log-tab')));
+    });
+    const copyBtn = $('logPayloadCopyBtn');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await copyText(currentText);
+          toast(t('logs.payloadCopied'), 'success');
+        } catch (e) {
+          toast(t('logs.payloadCopyFailed'), 'error');
+        }
+      }, { once: true });
+    }
+  }
+
   async function loadLogs() {
     try {
       const res = await api('/logs');
@@ -738,13 +901,12 @@
       return;
     }
 
-    let html = '<table class="logs-table"><thead><tr>' +
+    let html = '<table class="logs-table logs-table--compact"><thead><tr>' +
       '<th>' + escapeHtml(t('logs.time')) + '</th>' +
       '<th>' + escapeHtml(t('logs.status')) + '</th>' +
-      '<th>' + escapeHtml(t('logs.endpoint')) + '</th>' +
       '<th>' + escapeHtml(t('logs.model')) + '</th>' +
-      '<th>' + escapeHtml(t('logs.account')) + '</th>' +
-      '<th>' + escapeHtml(t('logs.tokens')) + '</th>' +
+      '<th>' + escapeHtml(t('logs.session')) + '</th>' +
+      '<th>' + escapeHtml(t('logs.context')) + '</th>' +
       '<th>' + escapeHtml(t('logs.duration')) + '</th>' +
       '<th>' + escapeHtml(t('logs.detail')) + '</th>' +
       '</tr></thead><tbody>';
@@ -758,15 +920,26 @@
           escapeHtml(errorTypeLabel(l.errorType || 'unknown')) + '</span> ' +
           '<span class="log-msg" title="' + escapeAttr(l.error) + '">' + escapeHtml(l.error) + '</span>';
       } else {
-        detailCell = '<span class="text-muted">' + (l.credits ? (l.credits.toFixed(3) + ' cr') : '-') + '</span>';
+        const parts = [];
+        if (l.credits) parts.push(l.credits.toFixed(3) + ' cr');
+        if (l.historyMessages) parts.push(l.historyMessages + ' hist');
+        if (l.payloadTruncated) parts.push('trunc');
+        if (l.contextWarning) parts.push('<span class="log-warning">' + escapeHtml(t('logs.contextWarning')) + '</span>');
+        if (l.id) {
+          parts.push('<button type="button" class="btn btn-outline btn-sm log-payload-btn" data-log-key="' +
+            escapeAttr(logEntryKey(l)) + '"><i class="fa-solid fa-code"></i> ' +
+            escapeHtml(t('logs.viewPayload')) + '</button>');
+        }
+        detailCell = parts.length ? parts.join(' · ') : '<span class="text-muted">-</span>';
       }
+      const modelCell = escapeHtml(logModelLabel(l)) +
+        (l.thinking ? '<br><span class="text-muted">' + escapeHtml(l.thinkingEffort || t('logs.thinkingOn')) + '</span>' : '');
       html += '<tr>' +
         '<td>' + escapeHtml(formatLogTime(l.time)) + '</td>' +
         '<td>' + statusCell + '</td>' +
-        '<td>' + escapeHtml(l.endpoint) + '</td>' +
-        '<td>' + escapeHtml(l.model || '-') + '</td>' +
-        '<td>' + escapeHtml(accountLabel(l.accountId)) + '</td>' +
-        '<td>' + (l.tokens ? formatNum(l.tokens) : '-') + '</td>' +
+        '<td>' + modelCell + '</td>' +
+        '<td>' + logSessionLabel(l) + '</td>' +
+        '<td>' + logContextCell(l) + '</td>' +
         '<td>' + (l.duration ? (l.duration + 'ms') : '-') + '</td>' +
         '<td>' + detailCell + '</td>' +
         '</tr>';
@@ -2752,6 +2925,15 @@
     // Logs tab
     const logsRefreshBtn = $('logsRefreshBtn');
     if (logsRefreshBtn) logsRefreshBtn.addEventListener('click', loadLogs);
+    const logsList = $('logsList');
+    if (logsList) {
+      logsList.addEventListener('click', (e) => {
+        const btn = e.target.closest('.log-payload-btn');
+        if (!btn) return;
+        const entry = findLogEntry(btn.dataset.logKey || '');
+        if (entry) showLogPayloadView(entry);
+      });
+    }
     const logsClearBtn = $('logsClearBtn');
     if (logsClearBtn) logsClearBtn.addEventListener('click', clearLogs);
     const logsAuto = $('logsAutoRefresh');

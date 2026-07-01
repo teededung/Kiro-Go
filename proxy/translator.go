@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"kiro-go/config"
+	"kiro-go/logger"
 	"regexp"
 	"strings"
 	"time"
@@ -38,22 +39,85 @@ var modelAliases = []modelMapping{
 // (claude-sonnet-4-20250514) are not accidentally rewritten.
 var claudeVersionPattern = regexp.MustCompile(`claude-(opus|sonnet|haiku)-(\d+)-(\d{1,2})\b`)
 
-// Thinking 模式提示
-const ThinkingModePrompt = `<thinking_mode>enabled</thinking_mode>
-<max_thinking_length>200000</max_thinking_length>`
+// Kiro upstream thinking budgets (aligned with @zhafron/opencode-kiro-auth defaults).
+const (
+	defaultThinkingBudget = 20000
+	kiroMaxThinkingBudget = 32768
+)
+
+// buildThinkingModePrompt injects Kiro's thinking_mode tags with a token budget cap.
+func buildThinkingModePrompt(budget int) string {
+	return fmt.Sprintf("<thinking_mode>enabled</thinking_mode>\n<max_thinking_length>%d</max_thinking_length>", budget)
+}
+
+// resolveThinkingBudget picks the max_thinking_length sent to Kiro when thinking is on.
+func resolveThinkingBudget(enabled bool, requested int) int {
+	if !enabled {
+		return 0
+	}
+	if requested <= 0 {
+		return defaultThinkingBudget
+	}
+	if requested > kiroMaxThinkingBudget {
+		return kiroMaxThinkingBudget
+	}
+	return requested
+}
+
+func extractOpenAIThinkingBudget(req *OpenAIRequest) int {
+	if req == nil {
+		return 0
+	}
+	// OpenCode sends variant thinkingConfig at the top level of the chat body.
+	if req.ThinkingConfig != nil && req.ThinkingConfig.ThinkingBudget > 0 {
+		return req.ThinkingConfig.ThinkingBudget
+	}
+	if req.ProviderOptions == nil {
+		return 0
+	}
+	raw, ok := req.ProviderOptions["thinkingConfig"]
+	if !ok || raw == nil {
+		return 0
+	}
+	cfg, ok := raw.(map[string]interface{})
+	if !ok {
+		return 0
+	}
+	return jsonNumberInt(cfg["thinkingBudget"])
+}
+
+func claudeThinkingBudget(thinking bool, cfg *ClaudeThinkingConfig) int {
+	if !thinking || cfg == nil || strings.ToLower(strings.TrimSpace(cfg.Type)) != "enabled" {
+		return 0
+	}
+	return cfg.BudgetTokens
+}
+
+func jsonNumberInt(v interface{}) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
+}
 
 const minimalFallbackUserContent = "."
 const toolResultsContinuationPrefix = "Tool results:"
 const toolResultImagePlaceholder = "[Tool returned an image; the image is attached to this message.]"
 
-// maxPayloadBytes is the upper bound for the serialized Kiro request body.
-// Kiro's upstream rejects oversized requests with HTTP 400
-// "Input is too long." (CONTENT_LENGTH_EXCEEDS_THRESHOLD). When a converted
-// payload exceeds this size we drop the oldest history turns (keeping the
-// system priming, the most recent turns, the active tool turn, and the current
-// message) and insert a placeholder note so the model knows context was elided.
-// The limit is kept conservatively below the observed upstream threshold to
-// leave room for headers and minor serialization overhead.
+// payloadTruncateEnabled controls proxy-side history elision before upstream
+// send. Disabled by default to match Kiro CLI / IDE behaviour — upstream owns
+// context limits and compaction. Set true only for emergency guardrails.
+const payloadTruncateEnabled = false
+
+// maxPayloadBytes is the upper bound used only when payloadTruncateEnabled is
+// true. Kiro upstream rejects oversized requests with HTTP 400 "Input is too
+// long." (CONTENT_LENGTH_EXCEEDS_THRESHOLD).
 const maxPayloadBytes = 900 * 1024
 
 // truncationPlaceholder is inserted in history where older turns were dropped to
@@ -126,9 +190,10 @@ type ClaudeRequest struct {
 	Temperature float64               `json:"temperature,omitempty"`
 	TopP        float64               `json:"top_p,omitempty"`
 	Stream      bool                  `json:"stream,omitempty"`
-	System      interface{}           `json:"system,omitempty"` // string or []SystemBlock
-	Thinking    *ClaudeThinkingConfig `json:"thinking,omitempty"`
-	Tools       []ClaudeTool          `json:"tools,omitempty"`
+	System       interface{}           `json:"system,omitempty"` // string or []SystemBlock
+	Thinking     *ClaudeThinkingConfig `json:"thinking,omitempty"`
+	OutputConfig *OutputConfig         `json:"output_config,omitempty"`
+	Tools        []ClaudeTool          `json:"tools,omitempty"`
 	ToolChoice  interface{}           `json:"tool_choice,omitempty"`
 }
 
@@ -162,10 +227,16 @@ type ImageSource struct {
 	Data      string `json:"data"`
 }
 
+type ClaudeCacheControl struct {
+	Type string `json:"type,omitempty"`
+	TTL  string `json:"ttl,omitempty"`
+}
+
 type ClaudeTool struct {
-	Name        string      `json:"name"`
-	Description string      `json:"description"`
-	InputSchema interface{} `json:"input_schema"`
+	Name         string              `json:"name"`
+	Description  string              `json:"description"`
+	InputSchema  interface{}         `json:"input_schema"`
+	CacheControl *ClaudeCacheControl `json:"cache_control,omitempty"`
 }
 
 type ClaudeResponse struct {
@@ -196,18 +267,19 @@ type ClaudeUsage struct {
 
 const maxToolDescLen = 10237
 
-func ClaudeToKiro(req *ClaudeRequest, thinking bool) *KiroPayload {
+func ClaudeToKiro(req *ClaudeRequest, thinking bool, thinkingBudget int) *KiroPayload {
 	modelID := MapModel(req.Model)
 	origin := "AI_EDITOR"
 
-	// 提取系统提示
-	systemPrompt := buildClaudeSystemPrompt(req.System, thinking)
+	effort, injectLegacyPrompt := thinkingDelivery(modelID, thinking, extractClaudeEffort(req), thinkingBudget)
+	systemPrompt := buildClaudeSystemPrompt(req.System, injectLegacyPrompt, thinkingBudget)
 
 	// 构建历史消息
 	history := make([]KiroHistoryMessage, 0)
 	var currentContent string
 	var currentImages []KiroImage
 	var currentToolResults []KiroToolResult
+	var currentCachePoint *KiroCachePoint
 
 	for i, msg := range req.Messages {
 		isLast := i == len(req.Messages)-1
@@ -220,11 +292,13 @@ func ClaudeToKiro(req *ClaudeRequest, thinking bool) *KiroPayload {
 				currentContent = content
 				currentImages = images
 				currentToolResults = toolResults
+				currentCachePoint = cacheBreakpointForContent(msg.Content)
 			} else {
 				userMsg := KiroUserInputMessage{
-					Content: content,
-					ModelID: modelID,
-					Origin:  origin,
+					Content:    content,
+					ModelID:    modelID,
+					Origin:     origin,
+					CachePoint: cacheBreakpointForContent(msg.Content),
 				}
 				if len(images) > 0 {
 					userMsg.Images = images
@@ -242,8 +316,9 @@ func ClaudeToKiro(req *ClaudeRequest, thinking bool) *KiroPayload {
 			content, toolUses := extractClaudeAssistantContent(msg.Content)
 			history = append(history, KiroHistoryMessage{
 				AssistantResponseMessage: &KiroAssistantResponseMessage{
-					Content:  content,
-					ToolUses: toolUses,
+					Content:    content,
+					ToolUses:   toolUses,
+					CachePoint: cacheBreakpointForContent(msg.Content),
 				},
 			})
 		}
@@ -253,12 +328,17 @@ func ClaudeToKiro(req *ClaudeRequest, thinking bool) *KiroPayload {
 
 	// Keep system instructions in history instead of user content.
 	if systemPrompt != "" {
+		sysCachePoint := (*KiroCachePoint)(nil)
+		if systemHasCacheBreakpoint(req.System) {
+			sysCachePoint = defaultKiroCachePoint()
+		}
 		priming := []KiroHistoryMessage{
 			{
 				UserInputMessage: &KiroUserInputMessage{
-					Content: systemPrompt,
-					ModelID: modelID,
-					Origin:  origin,
+					Content:    systemPrompt,
+					ModelID:    modelID,
+					Origin:     origin,
+					CachePoint: sysCachePoint,
 				},
 			},
 			{
@@ -308,10 +388,11 @@ func ClaudeToKiro(req *ClaudeRequest, thinking bool) *KiroPayload {
 	payload.ConversationState.AgentContinuationId = uuid.New().String()
 	payload.ConversationState.ConversationID = buildConversationID(modelID, systemPrompt, firstClaudeConversationAnchor(req.Messages))
 	payload.ConversationState.CurrentMessage.UserInputMessage = KiroUserInputMessage{
-		Content: finalContent,
-		ModelID: modelID,
-		Origin:  origin,
-		Images:  currentImages,
+		Content:    finalContent,
+		ModelID:    modelID,
+		Origin:     origin,
+		Images:     currentImages,
+		CachePoint: currentCachePoint,
 	}
 
 	// Only attach structured tool results when they answer the last history
@@ -339,21 +420,25 @@ func ClaudeToKiro(req *ClaudeRequest, thinking bool) *KiroPayload {
 		}
 	}
 
-	truncatePayloadToLimit(payload, systemPrompt != "")
+	applyThinkingEffort(payload, effort)
+	if payloadTruncateEnabled {
+		truncatePayloadToLimit(payload, systemPrompt != "")
+	}
 
 	return payload
 }
 
-func buildClaudeSystemPrompt(system interface{}, thinking bool) string {
+func buildClaudeSystemPrompt(system interface{}, injectLegacyThinking bool, thinkingBudget int) string {
 	systemPrompt := extractSystemPrompt(system)
 	systemPrompt = applyPromptFilters(systemPrompt)
-	if !thinking {
+	if !injectLegacyThinking {
 		return systemPrompt
 	}
+	prompt := buildThinkingModePrompt(resolveThinkingBudget(true, thinkingBudget))
 	if systemPrompt == "" {
-		return ThinkingModePrompt
+		return prompt
 	}
-	return ThinkingModePrompt + "\n\n" + systemPrompt
+	return prompt + "\n\n" + systemPrompt
 }
 
 // applyPromptFilters applies all enabled prompt filter rules to the system prompt.
@@ -538,7 +623,7 @@ func cloneClaudeRequestForThinking(req *ClaudeRequest, thinking bool) *ClaudeReq
 }
 
 func prependThinkingSystem(system interface{}) interface{} {
-	thinkingText := ThinkingModePrompt
+	thinkingText := buildThinkingModePrompt(defaultThinkingBudget)
 	if hasClaudeSystemContent(system) {
 		thinkingText += "\n"
 	}
@@ -791,13 +876,13 @@ func convertClaudeTools(tools []ClaudeTool) ([]KiroToolWrapper, map[string]strin
 		if sanitized != tool.Name {
 			nameMap[sanitized] = tool.Name
 		}
-		w := KiroToolWrapper{}
-		w.ToolSpecification.Name = sanitized
-		w.ToolSpecification.Description = normalizeToolDesc(desc, sanitized)
-		w.ToolSpecification.InputSchema = InputSchema{JSON: ensureObjectSchema(tool.InputSchema)}
-		result = append(result, w)
+		result = append(result, newKiroToolWrapper(
+			sanitized,
+			normalizeToolDesc(desc, sanitized),
+			tool.InputSchema,
+		))
 	}
-	return result, nameMap
+	return applyToolCachePoints(tools, result), nameMap
 }
 
 // ensureObjectSchema 确保工具 schema 顶层是 object，并清理 Kiro 不接受的字段。
@@ -976,14 +1061,21 @@ func KiroToClaudeResponse(content, thinkingContent string, includeEmptyThinkingB
 
 // ==================== OpenAI API 类型 ====================
 
+type OpenAIThinkingConfig struct {
+	ThinkingBudget int `json:"thinkingBudget,omitempty"`
+}
+
 type OpenAIRequest struct {
-	Model       string          `json:"model"`
-	Messages    []OpenAIMessage `json:"messages"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Temperature float64         `json:"temperature,omitempty"`
-	TopP        float64         `json:"top_p,omitempty"`
-	Stream      bool            `json:"stream,omitempty"`
-	Tools       []OpenAITool    `json:"tools,omitempty"`
+	Model            string                  `json:"model"`
+	Messages         []OpenAIMessage         `json:"messages"`
+	MaxTokens        int                     `json:"max_tokens,omitempty"`
+	Temperature      float64                 `json:"temperature,omitempty"`
+	TopP             float64                 `json:"top_p,omitempty"`
+	Stream           bool                    `json:"stream,omitempty"`
+	Tools            []OpenAITool            `json:"tools,omitempty"`
+	ThinkingConfig  *OpenAIThinkingConfig  `json:"thinkingConfig,omitempty"`
+	OutputConfig    *OutputConfig          `json:"output_config,omitempty"`
+	ProviderOptions map[string]interface{} `json:"providerOptions,omitempty"`
 }
 
 type OpenAIMessage struct {
@@ -1003,8 +1095,9 @@ type ToolCall struct {
 }
 
 type OpenAITool struct {
-	Type     string `json:"type"`
-	Function struct {
+	Type         string              `json:"type"`
+	CacheControl *ClaudeCacheControl `json:"cache_control,omitempty"`
+	Function     struct {
 		Name        string      `json:"name"`
 		Description string      `json:"description"`
 		Parameters  interface{} `json:"parameters"`
@@ -1025,11 +1118,12 @@ type OpenAITool struct {
 // which Kiro rejects with HTTP 400 "Improperly formed request".
 func (t *OpenAITool) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Type        string      `json:"type"`
-		Name        string      `json:"name"`
-		Description string      `json:"description"`
-		Parameters  interface{} `json:"parameters"`
-		Function    *struct {
+		Type         string              `json:"type"`
+		Name         string              `json:"name"`
+		Description  string              `json:"description"`
+		Parameters   interface{}         `json:"parameters"`
+		CacheControl *ClaudeCacheControl `json:"cache_control"`
+		Function     *struct {
 			Name        string      `json:"name"`
 			Description string      `json:"description"`
 			Parameters  interface{} `json:"parameters"`
@@ -1040,6 +1134,7 @@ func (t *OpenAITool) UnmarshalJSON(data []byte) error {
 	}
 
 	t.Type = raw.Type
+	t.CacheControl = raw.CacheControl
 	if raw.Function != nil {
 		t.Function.Name = raw.Function.Name
 		t.Function.Description = raw.Function.Description
@@ -1082,7 +1177,7 @@ type OpenAIUsage struct {
 
 // ==================== OpenAI -> Kiro 转换 ====================
 
-func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
+func OpenAIToKiro(req *OpenAIRequest, thinking bool, thinkingBudget int) *KiroPayload {
 	modelID := MapModel(req.Model)
 	origin := "AI_EDITOR"
 
@@ -1100,9 +1195,10 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
 		}
 	}
 
-	// 如果启用 thinking 模式，注入 thinking 提示
-	if thinking {
-		systemPrompt = ThinkingModePrompt + "\n\n" + systemPrompt
+	effort, injectLegacyPrompt := thinkingDelivery(modelID, thinking, extractOpenAIEffort(req), thinkingBudget)
+	if injectLegacyPrompt {
+		prompt := buildThinkingModePrompt(resolveThinkingBudget(true, thinkingBudget))
+		systemPrompt = prompt + "\n\n" + systemPrompt
 	}
 
 	// 构建历史消息
@@ -1110,6 +1206,7 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
 	var currentContent string
 	var currentImages []KiroImage
 	var currentToolResults []KiroToolResult
+	var currentCachePoint *KiroCachePoint
 
 	for i, msg := range nonSystemMessages {
 		isLast := i == len(nonSystemMessages)-1
@@ -1122,13 +1219,15 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
 			if isLast {
 				currentContent = content
 				currentImages = images
+				currentCachePoint = openAICacheBreakpointForContent(msg.Content)
 			} else {
 				history = append(history, KiroHistoryMessage{
 					UserInputMessage: &KiroUserInputMessage{
-						Content: content,
-						ModelID: modelID,
-						Origin:  origin,
-						Images:  images,
+						Content:    content,
+						ModelID:    modelID,
+						Origin:     origin,
+						Images:     images,
+						CachePoint: openAICacheBreakpointForContent(msg.Content),
 					},
 				})
 			}
@@ -1152,8 +1251,9 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
 
 			history = append(history, KiroHistoryMessage{
 				AssistantResponseMessage: &KiroAssistantResponseMessage{
-					Content:  content,
-					ToolUses: toolUses,
+					Content:    content,
+					ToolUses:   toolUses,
+					CachePoint: openAICacheBreakpointForContent(msg.Content),
 				},
 			})
 
@@ -1202,12 +1302,17 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
 
 	// Keep system instructions in history instead of user content.
 	if systemPrompt != "" {
+		sysCachePoint := (*KiroCachePoint)(nil)
+		if openAISystemHasCacheBreakpoint(req.Messages) {
+			sysCachePoint = defaultKiroCachePoint()
+		}
 		priming := []KiroHistoryMessage{
 			{
 				UserInputMessage: &KiroUserInputMessage{
-					Content: strings.TrimSpace(systemPrompt),
-					ModelID: modelID,
-					Origin:  origin,
+					Content:    strings.TrimSpace(systemPrompt),
+					ModelID:    modelID,
+					Origin:     origin,
+					CachePoint: sysCachePoint,
 				},
 			},
 			{
@@ -1250,10 +1355,11 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
 	payload.ConversationState.ChatTriggerType = "MANUAL"
 	payload.ConversationState.ConversationID = buildConversationID(modelID, systemPrompt, firstOpenAIConversationAnchor(nonSystemMessages))
 	payload.ConversationState.CurrentMessage.UserInputMessage = KiroUserInputMessage{
-		Content: finalContent,
-		ModelID: modelID,
-		Origin:  origin,
-		Images:  currentImages,
+		Content:    finalContent,
+		ModelID:    modelID,
+		Origin:     origin,
+		Images:     currentImages,
+		CachePoint: currentCachePoint,
 	}
 
 	var attachToolResults []KiroToolResult
@@ -1279,7 +1385,10 @@ func OpenAIToKiro(req *OpenAIRequest, thinking bool) *KiroPayload {
 		}
 	}
 
-	truncatePayloadToLimit(payload, systemPrompt != "")
+	applyThinkingEffort(payload, effort)
+	if payloadTruncateEnabled {
+		truncatePayloadToLimit(payload, systemPrompt != "")
+	}
 
 	return payload
 }
@@ -1625,7 +1734,11 @@ func truncatePayloadToLimit(payload *KiroPayload, hasPriming bool) {
 	if payload == nil {
 		return
 	}
+	originalHistory := len(payload.ConversationState.History)
+	payload.TruncateInfo = PayloadTruncateInfo{OriginalHistory: originalHistory}
+
 	if payloadByteSize(payload) <= maxPayloadBytes {
+		payload.TruncateInfo.KeptHistory = originalHistory
 		return
 	}
 
@@ -1688,6 +1801,19 @@ func truncatePayloadToLimit(payload *KiroPayload, hasPriming bool) {
 	// limit), shrink the current message content as a last resort.
 	if payloadByteSize(payload) > maxPayloadBytes {
 		truncateCurrentMessage(payload)
+	}
+
+	finalHistory := len(payload.ConversationState.History)
+	payload.TruncateInfo = PayloadTruncateInfo{
+		Truncated:       keepFrom > 0 || finalHistory < originalHistory,
+		OriginalHistory: originalHistory,
+		KeptHistory:     finalHistory,
+		DroppedHistory:  maxInt(originalHistory-finalHistory, 0),
+	}
+	if payload.TruncateInfo.Truncated {
+		logger.Warnf("[PayloadTruncate] history %d→%d (dropped %d) model=%s placeholder inserted",
+			originalHistory, finalHistory, payload.TruncateInfo.DroppedHistory,
+			currentMessageModelID(payload))
 	}
 }
 
@@ -1996,7 +2122,7 @@ func convertOpenAITools(tools []OpenAITool) []KiroToolWrapper {
 		return nil
 	}
 
-	result := make([]KiroToolWrapper, 0, len(tools))
+	specs := make([]KiroToolWrapper, 0, len(tools))
 	for _, tool := range tools {
 		if tool.Type != "function" {
 			continue
@@ -2010,13 +2136,13 @@ func convertOpenAITools(tools []OpenAITool) []KiroToolWrapper {
 			// Kiro rejects tools with empty names; skip unusable specs.
 			continue
 		}
-		wrapper := KiroToolWrapper{}
-		wrapper.ToolSpecification.Name = name
-		wrapper.ToolSpecification.Description = normalizeToolDesc(desc, name)
-		wrapper.ToolSpecification.InputSchema = InputSchema{JSON: ensureObjectSchema(tool.Function.Parameters)}
-		result = append(result, wrapper)
+		specs = append(specs, newKiroToolWrapper(
+			name,
+			normalizeToolDesc(desc, name),
+			tool.Function.Parameters,
+		))
 	}
-	return result
+	return applyOpenAIToolCachePoints(tools, specs)
 }
 
 // ==================== Kiro -> OpenAI 转换 ====================

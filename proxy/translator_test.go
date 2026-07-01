@@ -51,7 +51,7 @@ func TestOpenAIToKiroPreservesStructuredAssistantAndToolContent(t *testing.T) {
 		},
 	}
 
-	payload := OpenAIToKiro(req, false)
+	payload := OpenAIToKiro(req, false, 0)
 
 	// History starts with a priming pair.
 	if len(payload.ConversationState.History) != 4 {
@@ -121,7 +121,7 @@ func TestOpenAIToKiroAssistantMapContentInHistory(t *testing.T) {
 		},
 	}
 
-	payload := OpenAIToKiro(req, false)
+	payload := OpenAIToKiro(req, false, 0)
 
 	if len(payload.ConversationState.History) != 2 {
 		t.Fatalf("expected 2 history entries, got %d", len(payload.ConversationState.History))
@@ -156,7 +156,7 @@ func TestOpenAIToKiroAssistantToolCallsDoNotInjectPlaceholder(t *testing.T) {
 		},
 	}
 
-	payload := OpenAIToKiro(req, false)
+	payload := OpenAIToKiro(req, false, 0)
 
 	// The mid-history assistant turn carried ONLY a tool call (no text) and is
 	// not the active tool turn, so its structured toolUses are cleared. That
@@ -191,8 +191,8 @@ func TestOpenAIConversationIDStableFromAnchor(t *testing.T) {
 	reqA := &OpenAIRequest{Model: "claude-sonnet-4.5", Messages: baseMessages}
 	reqB := &OpenAIRequest{Model: "claude-sonnet-4.5", Messages: append(baseMessages, OpenAIMessage{Role: "assistant", Content: "Next step"})}
 
-	payloadA := OpenAIToKiro(reqA, false)
-	payloadB := OpenAIToKiro(reqB, false)
+	payloadA := OpenAIToKiro(reqA, false, 0)
+	payloadB := OpenAIToKiro(reqB, false, 0)
 
 	if payloadA.ConversationState.ConversationID == "" || payloadB.ConversationState.ConversationID == "" {
 		t.Fatalf("expected non-empty conversation IDs")
@@ -220,8 +220,8 @@ func TestClaudeConversationIDStableFromAnchor(t *testing.T) {
 		},
 	}
 
-	payloadA := ClaudeToKiro(reqA, false)
-	payloadB := ClaudeToKiro(reqB, false)
+	payloadA := ClaudeToKiro(reqA, false, 0)
+	payloadB := ClaudeToKiro(reqB, false, 0)
 
 	if payloadA.ConversationState.ConversationID == "" || payloadB.ConversationState.ConversationID == "" {
 		t.Fatalf("expected non-empty conversation IDs")
@@ -239,8 +239,8 @@ func TestOpenAIConversationIDRandomForSyntheticAnchor(t *testing.T) {
 		},
 	}
 
-	payloadA := OpenAIToKiro(req, false)
-	payloadB := OpenAIToKiro(req, false)
+	payloadA := OpenAIToKiro(req, false, 0)
+	payloadB := OpenAIToKiro(req, false, 0)
 
 	if payloadA.ConversationState.ConversationID == payloadB.ConversationState.ConversationID {
 		t.Fatalf("expected synthetic anchor to generate non-deterministic conversation IDs")
@@ -256,7 +256,7 @@ func TestClaudeToKiroDropsLeadingAssistantHistory(t *testing.T) {
 		},
 	}
 
-	payload := ClaudeToKiro(req, false)
+	payload := ClaudeToKiro(req, false, 0)
 
 	if len(payload.ConversationState.History) != 0 {
 		t.Fatalf("expected leading assistant-only history to be dropped, got %d entries", len(payload.ConversationState.History))
@@ -301,7 +301,7 @@ func TestToolResultsContinuationIncludesInstructionPrefix(t *testing.T) {
 		},
 	}
 
-	payload := OpenAIToKiro(req, false)
+	payload := OpenAIToKiro(req, false, 0)
 	content := payload.ConversationState.CurrentMessage.UserInputMessage.Content
 
 	if !strings.Contains(content, toolResultsContinuationPrefix) {
@@ -505,7 +505,7 @@ func TestClaudeToolResultImageAttachedToCurrentMessage(t *testing.T) {
 		},
 	}
 
-	payload := ClaudeToKiro(req, false)
+	payload := ClaudeToKiro(req, false, 0)
 	cur := payload.ConversationState.CurrentMessage.UserInputMessage
 	if len(cur.Images) != 1 {
 		t.Fatalf("expected tool_result image attached to current message, got %d images", len(cur.Images))
@@ -549,7 +549,7 @@ func TestClaudeToolResultMixedTextAndImage(t *testing.T) {
 		},
 	}
 
-	payload := ClaudeToKiro(req, false)
+	payload := ClaudeToKiro(req, false, 0)
 	cur := payload.ConversationState.CurrentMessage.UserInputMessage
 	if len(cur.Images) != 1 {
 		t.Fatalf("expected one image extracted, got %d", len(cur.Images))
@@ -582,7 +582,7 @@ func TestOpenAIToolResultImageAttachedToCurrentMessage(t *testing.T) {
 		},
 	}
 
-	payload := OpenAIToKiro(req, false)
+	payload := OpenAIToKiro(req, false, 0)
 	cur := payload.ConversationState.CurrentMessage.UserInputMessage
 	if len(cur.Images) != 1 {
 		t.Fatalf("expected tool image attached to current message, got %d", len(cur.Images))
@@ -622,7 +622,7 @@ func TestOpenAIToolResultImageCarriedWhenFollowedByUser(t *testing.T) {
 		},
 	}
 
-	payload := OpenAIToKiro(req, false)
+	payload := OpenAIToKiro(req, false, 0)
 
 	var toolHistImages int
 	for _, h := range payload.ConversationState.History {
@@ -638,5 +638,62 @@ func TestOpenAIToolResultImageCarriedWhenFollowedByUser(t *testing.T) {
 	cur := payload.ConversationState.CurrentMessage.UserInputMessage
 	if len(cur.Images) != 0 {
 		t.Fatalf("tool image should not leak into a later user message, got %d on current", len(cur.Images))
+	}
+}
+
+func TestResolveThinkingBudgetUsesKiroDefaults(t *testing.T) {
+	if got := resolveThinkingBudget(false, 32768); got != 0 {
+		t.Fatalf("expected 0 when disabled, got %d", got)
+	}
+	if got := resolveThinkingBudget(true, 0); got != defaultThinkingBudget {
+		t.Fatalf("expected default %d, got %d", defaultThinkingBudget, got)
+	}
+	if got := resolveThinkingBudget(true, 16384); got != 16384 {
+		t.Fatalf("expected 16384, got %d", got)
+	}
+	if got := resolveThinkingBudget(true, 999999); got != kiroMaxThinkingBudget {
+		t.Fatalf("expected capped max %d, got %d", kiroMaxThinkingBudget, got)
+	}
+}
+
+func TestOpenAIToKiroMapsThinkingBudgetToNativeEffortForSonnet5(t *testing.T) {
+	req := &OpenAIRequest{
+		Model: "claude-sonnet-5-thinking",
+		Messages: []OpenAIMessage{
+			{Role: "system", Content: "sys"},
+			{Role: "user", Content: "hi"},
+		},
+		ThinkingConfig: &OpenAIThinkingConfig{ThinkingBudget: 32768},
+	}
+	payload := OpenAIToKiro(req, true, resolveThinkingBudget(true, extractOpenAIThinkingBudget(req)))
+	if payload == nil || len(payload.ConversationState.History) == 0 {
+		t.Fatal("expected history with system priming")
+	}
+	sys := payload.ConversationState.History[0].UserInputMessage.Content
+	if strings.Contains(sys, "<thinking_mode>") || strings.Contains(sys, "<max_thinking_length>") {
+		t.Fatalf("effort-capable model should not inject legacy thinking XML, got %q", sys)
+	}
+	amrf := payload.AdditionalModelRequestFields
+	if amrf == nil || amrf.OutputConfig == nil || amrf.OutputConfig.Effort != EffortMax {
+		t.Fatalf("expected additionalModelRequestFields.output_config.effort=max, got %+v", amrf)
+	}
+}
+
+func TestOpenAIToKiroFallsBackToLegacyThinkingXMLForUnsupportedModel(t *testing.T) {
+	req := &OpenAIRequest{
+		Model: "claude-haiku-4.5-thinking",
+		Messages: []OpenAIMessage{
+			{Role: "system", Content: "sys"},
+			{Role: "user", Content: "hi"},
+		},
+		ThinkingConfig: &OpenAIThinkingConfig{ThinkingBudget: 16384},
+	}
+	payload := OpenAIToKiro(req, true, resolveThinkingBudget(true, extractOpenAIThinkingBudget(req)))
+	sys := payload.ConversationState.History[0].UserInputMessage.Content
+	if !strings.Contains(sys, "<max_thinking_length>16384</max_thinking_length>") {
+		t.Fatalf("expected legacy thinking XML for unsupported model, got %q", sys)
+	}
+	if payload.AdditionalModelRequestFields != nil {
+		t.Fatalf("expected no additionalModelRequestFields for unsupported model, got %+v", payload.AdditionalModelRequestFields)
 	}
 }

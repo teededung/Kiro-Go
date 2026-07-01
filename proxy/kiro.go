@@ -155,14 +155,33 @@ type KiroPayload struct {
 		} `json:"currentMessage"`
 		History []KiroHistoryMessage `json:"history,omitempty"`
 	} `json:"conversationState"`
-	ProfileArn      string           `json:"profileArn,omitempty"`
-	InferenceConfig *InferenceConfig `json:"inferenceConfig,omitempty"`
+	ProfileArn                   string                        `json:"profileArn,omitempty"`
+	AdditionalModelRequestFields *AdditionalModelRequestFields `json:"additionalModelRequestFields,omitempty"`
+	InferenceConfig              *InferenceConfig              `json:"inferenceConfig,omitempty"`
 
 	// ToolNameMap maps sanitized tool names (sent to Kiro) back to the
 	// original names supplied by the client. Used to restore original names
 	// in tool_use responses so the client can match them to its tool registry.
 	// Not serialized to the Kiro API request body.
 	ToolNameMap map[string]string `json:"-"`
+	// TruncateInfo records proxy-side history elision performed by truncatePayloadToLimit.
+	TruncateInfo PayloadTruncateInfo `json:"-"`
+}
+
+// PayloadTruncateInfo describes proxy-side payload trimming before upstream send.
+type PayloadTruncateInfo struct {
+	Truncated       bool `json:"truncated"`
+	OriginalHistory int  `json:"originalHistory,omitempty"`
+	KeptHistory     int  `json:"keptHistory,omitempty"`
+	DroppedHistory  int  `json:"droppedHistory,omitempty"`
+}
+
+type AdditionalModelRequestFields struct {
+	OutputConfig *OutputConfig `json:"output_config,omitempty"`
+}
+
+type OutputConfig struct {
+	Effort string `json:"effort,omitempty"`
 }
 
 type KiroUserInputMessage struct {
@@ -171,6 +190,7 @@ type KiroUserInputMessage struct {
 	Origin                  string                   `json:"origin"`
 	Images                  []KiroImage              `json:"images,omitempty"`
 	UserInputMessageContext *UserInputMessageContext `json:"userInputMessageContext,omitempty"`
+	CachePoint              *KiroCachePoint          `json:"cachePoint,omitempty"`
 }
 
 type UserInputMessageContext struct {
@@ -178,12 +198,34 @@ type UserInputMessageContext struct {
 	ToolResults []KiroToolResult  `json:"toolResults,omitempty"`
 }
 
+// KiroCachePoint marks a prompt-cache breakpoint on the Kiro wire format.
+type KiroCachePoint struct {
+	Type string `json:"type"`
+}
+
+// KiroToolSpecification defines a tool in the Kiro API.
+type KiroToolSpecification struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	InputSchema InputSchema `json:"inputSchema"`
+}
+
+// KiroToolWrapper is a union entry in the tools array: either toolSpecification
+// or cachePoint. Use custom JSON marshaling so only one key is emitted.
 type KiroToolWrapper struct {
-	ToolSpecification struct {
-		Name        string      `json:"name"`
-		Description string      `json:"description"`
-		InputSchema InputSchema `json:"inputSchema"`
-	} `json:"toolSpecification"`
+	ToolSpecification *KiroToolSpecification `json:"-"`
+	CachePoint        *KiroCachePoint        `json:"-"`
+}
+
+func (w KiroToolWrapper) MarshalJSON() ([]byte, error) {
+	if w.CachePoint != nil {
+		return json.Marshal(struct {
+			CachePoint *KiroCachePoint `json:"cachePoint"`
+		}{CachePoint: w.CachePoint})
+	}
+	return json.Marshal(struct {
+		ToolSpecification *KiroToolSpecification `json:"toolSpecification"`
+	}{ToolSpecification: w.ToolSpecification})
 }
 
 type InputSchema struct {
@@ -213,8 +255,9 @@ type KiroHistoryMessage struct {
 }
 
 type KiroAssistantResponseMessage struct {
-	Content  string        `json:"content"`
-	ToolUses []KiroToolUse `json:"toolUses,omitempty"`
+	Content    string         `json:"content"`
+	ToolUses   []KiroToolUse  `json:"toolUses,omitempty"`
+	CachePoint *KiroCachePoint `json:"cachePoint,omitempty"`
 }
 
 type KiroToolUse struct {
@@ -239,6 +282,8 @@ type KiroStreamCallback struct {
 	OnError        func(err error)
 	OnCredits      func(credits float64)
 	OnContextUsage func(percentage float64)
+	// Usage is populated by parseEventStream before OnComplete fires.
+	Usage StreamUsageSnapshot
 }
 
 // ==================== API Call ====================
@@ -422,6 +467,8 @@ func parseEventStream(body io.Reader, callback *KiroStreamCallback) error {
 	// Read directly without bufio to avoid buffering latency in streaming responses.
 	var inputTokens, outputTokens int
 	var totalCredits float64
+	var hasMetadata, hasMetering, hasContextUsage bool
+	var contextUsagePct float64
 	var currentToolUse *toolUseState
 	var lastAssistantContent string
 	var lastReasoningContent string
@@ -467,6 +514,7 @@ func parseEventStream(body io.Reader, callback *KiroStreamCallback) error {
 			continue
 		}
 
+		prevInput, prevOutput := inputTokens, outputTokens
 		inputTokens, outputTokens = updateTokensFromEvent(event, inputTokens, outputTokens)
 
 		// Dispatch by event type.
@@ -487,12 +535,19 @@ func parseEventStream(body io.Reader, callback *KiroStreamCallback) error {
 			}
 		case "toolUseEvent":
 			currentToolUse = handleToolUseEvent(event, currentToolUse, callback)
+		case "metadataEvent":
+			hasMetadata = true
 		case "meteringEvent":
 			if usage, ok := event["usage"].(float64); ok {
 				totalCredits += usage
 			}
+			if inputTokens != prevInput || outputTokens != prevOutput {
+				hasMetering = true
+			}
 		case "contextUsageEvent":
 			if pct, ok := event["contextUsagePercentage"].(float64); ok {
+				hasContextUsage = true
+				contextUsagePct = pct
 				if callback.OnContextUsage != nil {
 					callback.OnContextUsage(pct)
 				}
@@ -508,6 +563,14 @@ func parseEventStream(body io.Reader, callback *KiroStreamCallback) error {
 		callback.OnCredits(totalCredits)
 	}
 
+	callback.Usage = StreamUsageSnapshot{
+		StreamInputTokens:  inputTokens,
+		StreamOutputTokens: outputTokens,
+		HasMetadata:        hasMetadata,
+		HasMetering:        hasMetering,
+		HasContextUsage:    hasContextUsage,
+		ContextUsagePct:    contextUsagePct,
+	}
 	if callback.OnComplete != nil {
 		callback.OnComplete(inputTokens, outputTokens)
 	}
