@@ -110,7 +110,79 @@ cd Kiro-Go
 docker compose up -d --build
 ```
 
-Point OpenCode at `http://localhost:8080/v1` (OpenAI-compatible provider) or use the native Kiro plugin; see the [OpenCode provider setup](https://github.com/tickernelz/opencode-kiro-auth) if you prefer direct Kiro auth.
+### OpenCode configuration
+
+Add the provider below to `~/.config/opencode/opencode.json` under `"provider"`. Create an API key in the Kiro-Go admin panel (**Settings → API Keys**) and replace the placeholder `apiKey`. `setCacheKey: true` is recommended; this fork also auto-injects cache breakpoints when the client sends none.
+
+```json
+{
+  "provider": {
+    "kiro-go": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://localhost:8080/v1",
+        "apiKey": "sk-your-kiro-go-api-key",
+        "timeout": false,
+        "chunkTimeout": 300000,
+        "setCacheKey": true
+      },
+      "models": {
+        "claude-opus-4.8-thinking": {
+          "name": "Claude Opus 4.8 Thinking",
+          "reasoning": true,
+          "limit": {
+            "context": 1000000,
+            "output": 64000
+          },
+          "modalities": {
+            "input": ["text", "image", "pdf"],
+            "output": ["text"]
+          },
+          "variants": {
+            "low": { "thinkingConfig": { "thinkingBudget": 8192 } },
+            "medium": { "thinkingConfig": { "thinkingBudget": 16384 } },
+            "max": { "thinkingConfig": { "thinkingBudget": 32768 } }
+          }
+        },
+        "claude-opus-4-7-thinking": {
+          "name": "Claude Opus 4.7 Thinking",
+          "reasoning": true,
+          "limit": { "context": 1000000, "output": 64000 },
+          "modalities": {
+            "input": ["text", "image", "pdf"],
+            "output": ["text"]
+          },
+          "variants": {
+            "low": { "thinkingConfig": { "thinkingBudget": 8192 } },
+            "medium": { "thinkingConfig": { "thinkingBudget": 16384 } },
+            "high": { "thinkingConfig": { "thinkingBudget": 24576 } },
+            "max": { "thinkingConfig": { "thinkingBudget": 32768 } }
+          }
+        },
+        "claude-sonnet-5-thinking": {
+          "name": "Claude Sonnet 5 Thinking",
+          "reasoning": true,
+          "limit": {
+            "context": 1000000,
+            "output": 64000
+          },
+          "modalities": {
+            "input": ["text", "image", "pdf"],
+            "output": ["text"]
+          },
+          "variants": {
+            "low": { "thinkingConfig": { "thinkingBudget": 8192 } },
+            "medium": { "thinkingConfig": { "thinkingBudget": 16384 } },
+            "max": { "thinkingConfig": { "thinkingBudget": 32768 } }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Select a model in OpenCode, for example `kiro-go/claude-sonnet-5-thinking`. For direct Kiro auth without this proxy, see [opencode-kiro-auth](https://github.com/tickernelz/opencode-kiro-auth).
 
 ### Native thinking effort (Sonnet 5 / Opus 4.8+)
 
