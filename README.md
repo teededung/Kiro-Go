@@ -100,6 +100,48 @@ curl http://localhost:8080/v1/chat/completions \
 
 Append a suffix (default `-thinking`) to the model name, e.g. `claude-sonnet-4.5-thinking`. Claude-compatible requests that include a top-level `thinking` config such as `{"type":"enabled","budget_tokens":2048}` or `{"type":"adaptive"}` also enable thinking mode automatically. Configure output format in the admin panel under Settings - Thinking Mode.
 
+## OpenCode & Proxy Enhancements
+
+This fork (`feat/opencode-prompt-cache`) adds integration and observability aimed at [OpenCode](https://opencode.ai) and long-running agent sessions. Upstream Quorinex/Kiro-Go does not include these yet.
+
+### Native thinking effort (Sonnet 5 / Opus 4.8+)
+
+- Maps OpenCode `thinkingConfig.thinkingBudget` and explicit effort hints to Kiro's native `output_config.effort` (`low` → `max`, including `xhigh` on supported models).
+- Uses `additionalModelRequestFields` on effort-capable models instead of legacy `<thinking_mode>` XML when possible.
+- Falls back to legacy XML only for models that do not support native effort.
+- Admin logs show `thinkingMode: native_effort | legacy_xml | off` and the resolved effort level.
+
+### Prompt cache
+
+- **Client forwarding**: Anthropic `cache_control` and OpenAI-compatible `cache_control` on system, messages, assistant history, current turn, and tools are translated to Kiro `cachePoint` breakpoints.
+- **Auto-inject**: When the client sends no breakpoints (common with OpenCode `setCacheKey` over the OpenAI API), the proxy injects breakpoints on system priming, trailing tools, and the last history message.
+- **Usage reporting**: Local prompt-cache tracker reports `cache_creation_input_tokens` / `cache_read_input_tokens` on both Claude and OpenAI response paths when breakpoints are active.
+- **Admin**: Request logs show `cachePointTotal / clientCacheBreakpoints` (e.g. `3/0` = proxy-injected cache, client sent none).
+
+### Usage & context telemetry
+
+- Resolves input tokens from the Kiro stream with kirocc-aligned priority: stream metadata/metering → client estimate → `contextUsagePercentage`.
+- When OpenCode's client estimate is inflated (e.g. after compaction), trusts Kiro `context_usage` if estimate exceeds 3× the upstream value.
+- Admin context column prefers **Kiro context tokens** over client estimates so context % stays stable (~19% real vs ~70% estimated).
+- Tracks `usageSource` (`estimated`, `context_usage`, `metadata`, …), `upstreamBytes`, payload size, and per-request Kiro context %.
+
+### OpenCode session & compaction awareness
+
+- Reads `X-Session-Id` / `x-session-affinity` (and parent session headers) into admin logs for correlating multi-turn agent runs.
+- Detects OpenCode **compaction requests** (`Create a new anchored summary` in the last user message).
+- Flags **post-compaction** turns when history collapses sharply within the same session.
+- Warns on suspected **upstream context drops** (large input or context % decrease vs. the previous request in the same session), with false-positive suppression when switching from inflated estimates to Kiro-reported context.
+
+### Admin log viewer upgrades
+
+- Richer per-request context cell: tokens, %, usage source, estimate vs. billed vs. Kiro, history length, cache ratio, compaction/truncation flags.
+- Payload inspector with **Client** vs **Upstream (Kiro)** JSON tabs.
+- Structured upstream summary: model, thinking mode, tool count, cache-point breakdown, truncation stats.
+
+### Token estimation
+
+- Post-translation Kiro payload token estimate (`estimateKiroPayloadInputTokens`) used when it is more accurate than the raw client estimate after proxy transforms/truncation guards.
+
 ## Outbound Proxy
 
 For users in restricted network regions, configure an outbound proxy in the admin panel under **Settings - Outbound Proxy Settings**. Supports SOCKS5 and HTTP proxies.
