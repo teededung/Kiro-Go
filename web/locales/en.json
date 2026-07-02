@@ -486,6 +486,7 @@
   "logs.contextWarning": "Context drop",
   "logs.payloadTruncated": "Proxy truncated",
   "logs.estimated": "est",
+  "logs.billedTokens": "billed",
   "logs.kiroTokens": "kiro tok",
   "logs.upstream": "up",
   "logs.cache": "cache",

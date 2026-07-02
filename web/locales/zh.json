@@ -486,6 +486,7 @@
   "logs.contextWarning": "上下文骤降",
   "logs.payloadTruncated": "代理截断",
   "logs.estimated": "估计",
+  "logs.billedTokens": "计费",
   "logs.kiroTokens": "Kiro tok",
   "logs.upstream": "上游",
   "logs.cache": "缓存",

@@ -156,17 +156,19 @@ func (h *Handler) finalizeSuccessUsageLog(logInfo *apiRequestLogInfo, accountID 
 		logInfo.ContextUsagePct = usage.ContextUsagePct
 		logInfo.KiroContextTokens = inputTokensFromContextUsage(usage.ContextUsagePct, model)
 	}
+	displayTokens := preferredContextDisplayTokens(inputTokens, logInfo.KiroContextTokens)
 	window := getContextWindowSize(model)
-	displayPct := contextPercent(inputTokens, window)
+	displayPct := contextPercent(displayTokens, window)
 	logInfo.ComputedContextPct = displayPct
 	logInfo.ContextWarning = h.usageBaselines.detectDrop(
 		accountID,
 		logInfo.RequestModel,
 		logInfo.SessionID,
-		inputTokens,
+		displayTokens,
 		logInfo.HistoryMessages,
 		displayPct,
 		window,
+		logInfo.KiroContextTokens > 0,
 	)
 }
 

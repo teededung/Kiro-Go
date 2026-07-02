@@ -16,6 +16,7 @@ type usageBaseline struct {
 	inputTokens     int
 	historyMessages int
 	contextPct      float64
+	hadKiroTokens   bool
 }
 
 // usageBaselineTracker remembers the last successful request per account+model so
@@ -37,7 +38,7 @@ func usageBaselineKey(accountID, requestModel, sessionID string) string {
 	return key
 }
 
-func (t *usageBaselineTracker) detectDrop(accountID, requestModel, sessionID string, inputTokens, historyMessages int, contextPct float64, contextWindow int) string {
+func (t *usageBaselineTracker) detectDrop(accountID, requestModel, sessionID string, inputTokens, historyMessages int, contextPct float64, contextWindow int, hadKiroTokens bool) string {
 	if t == nil || accountID == "" || requestModel == "" {
 		return ""
 	}
@@ -51,6 +52,7 @@ func (t *usageBaselineTracker) detectDrop(accountID, requestModel, sessionID str
 		inputTokens:     inputTokens,
 		historyMessages: historyMessages,
 		contextPct:      contextPct,
+		hadKiroTokens:   hadKiroTokens,
 	}
 	if !ok || prev.inputTokens <= 0 {
 		return ""
@@ -58,7 +60,13 @@ func (t *usageBaselineTracker) detectDrop(accountID, requestModel, sessionID str
 
 	var reasons []string
 	if inputTokens > 0 && prev.inputTokens-inputTokens >= contextDropMinInputTokens {
-		reasons = append(reasons, fmt.Sprintf("input_tokens %d→%d", prev.inputTokens, inputTokens))
+		// Skip false positives when the previous row used an inflated client
+		// estimate and this row reports authoritative Kiro context_usage.
+		estimateInflation := hadKiroTokens && !prev.hadKiroTokens &&
+			prev.inputTokens > inputTokens*contextUsageEstimateTrustRatio
+		if !estimateInflation {
+			reasons = append(reasons, fmt.Sprintf("input_tokens %d→%d", prev.inputTokens, inputTokens))
+		}
 	}
 	if historyMessages >= 0 && prev.historyMessages-historyMessages >= contextDropMinHistoryTurns {
 		reasons = append(reasons, fmt.Sprintf("history_messages %d→%d", prev.historyMessages, historyMessages))

@@ -61,6 +61,16 @@ func ResolveStreamInputTokens(snap StreamUsageSnapshot, estimatedInput int, mode
 // treat the client estimate as inflated (post-compaction summary, etc.).
 const contextUsageEstimateTrustRatio = 3
 
+// preferredContextDisplayTokens picks the token count shown in admin context
+// columns. Kiro context_usage is authoritative when present; otherwise fall
+// back to the resolved input token count for the request.
+func preferredContextDisplayTokens(inputTokens, kiroContextTokens int) int {
+	if kiroContextTokens > 0 {
+		return kiroContextTokens
+	}
+	return inputTokens
+}
+
 func inputTokensFromContextUsage(pct float64, model string) int {
 	window := getContextWindowSize(model)
 	if window <= 0 {

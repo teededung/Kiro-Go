@@ -737,27 +737,34 @@
     return '';
   }
 
+  function logContextDisplayTokens(entry) {
+    if (entry.kiroContextTokens > 0) return entry.kiroContextTokens;
+    return entry.inputTokens || 0;
+  }
+
+  function logContextDisplayPct(entry, displayTokens) {
+    if (entry.computedContextPct > 0) return entry.computedContextPct.toFixed(1);
+    if (displayTokens > 0) return (displayTokens / 1000000 * 100).toFixed(1);
+    return '0.0';
+  }
+
   function logContextCell(entry) {
-    if (!entry.inputTokens) {
+    const displayTokens = logContextDisplayTokens(entry);
+    if (!displayTokens) {
       return '<span class="text-muted">-</span>';
     }
-    const pct = entry.computedContextPct > 0
-      ? entry.computedContextPct.toFixed(1)
-      : (entry.inputTokens / 1000000 * 100).toFixed(1);
-    let html = '<span>' + formatNum(entry.inputTokens) + ' <span class="text-muted">(' + pct + '%)</span></span>';
+    const pct = logContextDisplayPct(entry, displayTokens);
+    let html = '<span>' + formatNum(displayTokens) + ' <span class="text-muted">(' + pct + '%)</span></span>';
     if (entry.usageSource) {
       html += '<br><span class="text-muted">' + escapeHtml(entry.usageSource) + '</span>';
     }
-    if (entry.estimatedInputTokens > 0 && entry.estimatedInputTokens !== entry.inputTokens) {
+    if (entry.estimatedInputTokens > 0 && entry.estimatedInputTokens !== displayTokens) {
       html += '<br><span class="text-muted">' + escapeHtml(t('logs.estimated')) + ' ' +
         formatNum(entry.estimatedInputTokens) + '</span>';
     }
-    if (entry.kiroContextTokens > 0 && entry.kiroContextTokens !== entry.inputTokens) {
-      html += '<br><span class="text-muted">' + escapeHtml(t('logs.kiroTokens')) + ' ' +
-        formatNum(entry.kiroContextTokens) + '</span>';
-    }
-    if (entry.contextUsagePct > 0) {
-      html += '<br><span class="text-muted">kiro ' + entry.contextUsagePct.toFixed(1) + '%</span>';
+    if (entry.inputTokens > 0 && entry.inputTokens !== displayTokens) {
+      html += '<br><span class="text-muted">' + escapeHtml(t('logs.billedTokens')) + ' ' +
+        formatNum(entry.inputTokens) + '</span>';
     }
     if (entry.upstreamBytes > 0) {
       html += '<br><span class="text-muted">' + escapeHtml(t('logs.upstream')) + ' ' +
@@ -831,7 +838,7 @@
       detail.payloadBytes ? (t('logs.clientBytes') + ' ' + formatNum(detail.payloadBytes)) : '',
       detail.upstreamBytes ? (t('logs.upstream') + ' ' + formatNum(Math.round(detail.upstreamBytes / 1024)) + 'KB') : '',
       detail.sessionId ? (t('logs.session') + ' ' + detail.sessionId.slice(-12)) : '',
-      detail.inputTokens ? (formatNum(detail.inputTokens) + ' tok') : '',
+      logContextDisplayTokens(detail) ? (formatNum(logContextDisplayTokens(detail)) + ' tok') : '',
       (detail.cachePointTotal > 0 || detail.clientCacheBreakpoints > 0)
         ? (t('logs.cache') + ' ' + (detail.cachePointTotal || 0) + '/' + (detail.clientCacheBreakpoints || 0))
         : ''
