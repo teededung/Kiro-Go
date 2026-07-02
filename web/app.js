@@ -923,9 +923,10 @@
         escapeHtml(isErr ? t('logs.statusError') : t('logs.statusSuccess')) + '</span>';
       let detailCell;
       if (isErr) {
-        detailCell = '<span class="err-badge err-badge--' + escapeAttr(l.errorType || 'unknown') + '">' +
-          escapeHtml(errorTypeLabel(l.errorType || 'unknown')) + '</span> ' +
-          '<span class="log-msg" title="' + escapeAttr(l.error) + '">' + escapeHtml(l.error) + '</span>';
+        detailCell = '<div class="log-detail">' +
+          '<span class="err-badge err-badge--' + escapeAttr(l.errorType || 'unknown') + '">' +
+          escapeHtml(errorTypeLabel(l.errorType || 'unknown')) + '</span>' +
+          '<div class="log-msg">' + escapeHtml(l.error) + '</div></div>';
       } else {
         const parts = [];
         if (l.credits) parts.push(l.credits.toFixed(3) + ' cr');
@@ -948,7 +949,7 @@
         '<td>' + logSessionLabel(l) + '</td>' +
         '<td>' + logContextCell(l) + '</td>' +
         '<td>' + (l.duration ? (l.duration + 'ms') : '-') + '</td>' +
-        '<td>' + detailCell + '</td>' +
+        '<td class="logs-table__detail">' + detailCell + '</td>' +
         '</tr>';
     }
     html += '</tbody></table>';

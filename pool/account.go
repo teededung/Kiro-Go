@@ -381,8 +381,8 @@ func (p *AccountPool) MarkOverLimit(id string) {
 	p.Reload()
 }
 
-// UpdateToken 更新账号 Token
-func (p *AccountPool) UpdateToken(id, accessToken, refreshToken string, expiresAt int64) {
+// UpdateToken 更新账号 Token（以及可选的 profileArn）
+func (p *AccountPool) UpdateToken(id, accessToken, refreshToken string, expiresAt int64, profileArn string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range p.accounts {
@@ -392,6 +392,9 @@ func (p *AccountPool) UpdateToken(id, accessToken, refreshToken string, expiresA
 				p.accounts[i].RefreshToken = refreshToken
 			}
 			p.accounts[i].ExpiresAt = expiresAt
+			if profileArn != "" {
+				p.accounts[i].ProfileArn = profileArn
+			}
 		}
 	}
 }

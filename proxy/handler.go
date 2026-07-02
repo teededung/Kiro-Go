@@ -440,7 +440,7 @@ func (h *Handler) refreshAllAccounts() {
 			}
 			account.ExpiresAt = newExpiresAt
 			config.UpdateAccountToken(account.ID, newAccessToken, newRefreshToken, newExpiresAt)
-			h.pool.UpdateToken(account.ID, newAccessToken, newRefreshToken, newExpiresAt)
+			h.pool.UpdateToken(account.ID, newAccessToken, newRefreshToken, newExpiresAt, profileArn)
 			if profileArn != "" {
 				account.ProfileArn = profileArn
 				config.UpdateAccountProfileArn(account.ID, profileArn)
@@ -1428,7 +1428,9 @@ func (h *Handler) handleClaudeStream(w http.ResponseWriter, payload *KiroPayload
 	}
 
 	h.recordFailureWithDetails("claude", model, "", logInfo, lastErr)
-	h.sendClaudeError(w, 500, "api_error", lastErr.Error())
+	status, errType := claudeUpstreamError(lastErr)
+	applyUpstreamRetryAfter(w, lastErr)
+	h.sendClaudeError(w, status, errType, lastErr.Error())
 }
 
 func (h *Handler) sendSSE(w http.ResponseWriter, flusher http.Flusher, event string, data interface{}) {
@@ -1750,7 +1752,9 @@ func (h *Handler) handleClaudeNonStream(w http.ResponseWriter, payload *KiroPayl
 	}
 
 	h.recordFailureWithDetails("claude", model, "", logInfo, lastErr)
-	h.sendClaudeError(w, 500, "api_error", lastErr.Error())
+	status, errType := claudeUpstreamError(lastErr)
+	applyUpstreamRetryAfter(w, lastErr)
+	h.sendClaudeError(w, status, errType, lastErr.Error())
 }
 
 func (h *Handler) sendClaudeError(w http.ResponseWriter, status int, errType, message string) {
@@ -2192,7 +2196,9 @@ func (h *Handler) handleOpenAIStream(w http.ResponseWriter, payload *KiroPayload
 	}
 
 	h.recordFailureWithDetails("openai", model, "", logInfo, lastErr)
-	h.sendOpenAIError(w, 500, "server_error", lastErr.Error())
+	status, errType := openAIUpstreamError(lastErr)
+	applyUpstreamRetryAfter(w, lastErr)
+	h.sendOpenAIError(w, status, errType, lastErr.Error())
 }
 
 // handleOpenAINonStream OpenAI 非流式响应
@@ -2277,7 +2283,9 @@ func (h *Handler) handleOpenAINonStream(w http.ResponseWriter, payload *KiroPayl
 	}
 
 	h.recordFailureWithDetails("openai", model, "", logInfo, lastErr)
-	h.sendOpenAIError(w, 500, "server_error", lastErr.Error())
+	status, errType := openAIUpstreamError(lastErr)
+	applyUpstreamRetryAfter(w, lastErr)
+	h.sendOpenAIError(w, status, errType, lastErr.Error())
 }
 
 func (h *Handler) sendOpenAIError(w http.ResponseWriter, status int, errType, message string) {
@@ -2293,6 +2301,7 @@ func (h *Handler) sendOpenAIError(w http.ResponseWriter, status int, errType, me
 
 // ensureValidToken 确保 token 有效
 func (h *Handler) ensureValidToken(account *config.Account) error {
+	config.NormalizeExternalIdpAccount(account)
 	if account.ExpiresAt == 0 || time.Now().Unix() < account.ExpiresAt-tokenRefreshSkewSeconds {
 		return nil
 	}
@@ -2317,7 +2326,7 @@ func (h *Handler) ensureValidToken(account *config.Account) error {
 	}
 
 	// 更新内存
-	h.pool.UpdateToken(account.ID, accessToken, refreshToken, expiresAt)
+	h.pool.UpdateToken(account.ID, accessToken, refreshToken, expiresAt, profileArn)
 	account.AccessToken = accessToken
 	if refreshToken != "" {
 		account.RefreshToken = refreshToken
@@ -2330,6 +2339,7 @@ func (h *Handler) ensureValidToken(account *config.Account) error {
 
 	// 持久化
 	config.UpdateAccountToken(account.ID, accessToken, refreshToken, expiresAt)
+	config.UpdateAccountExternalIdpMetadata(account.ID, account.TokenEndpoint, account.IssuerURL, account.Scopes)
 
 	return nil
 }
@@ -2799,7 +2809,7 @@ func (h *Handler) apiBatchAccounts(w http.ResponseWriter, r *http.Request) {
 						account.ProfileArn = profileArn
 						config.UpdateAccountProfileArn(id, profileArn)
 					}
-					h.pool.UpdateToken(id, newAccess, newRefresh, newExpires)
+					h.pool.UpdateToken(id, newAccess, newRefresh, newExpires, profileArn)
 				}
 			}
 			// 刷新账户信息
@@ -3397,7 +3407,9 @@ func (h *Handler) apiTestAccount(w http.ResponseWriter, r *http.Request, id stri
 
 	err := CallKiroAPI(account, kiroPayload, callback)
 	if err != nil {
-		w.WriteHeader(500)
+		status, _ := openAIUpstreamError(err)
+		applyUpstreamRetryAfter(w, err)
+		w.WriteHeader(status)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
@@ -3441,7 +3453,7 @@ func (h *Handler) apiRefreshAccount(w http.ResponseWriter, r *http.Request, id s
 		}
 		account.ExpiresAt = newExpiresAt
 		config.UpdateAccountToken(id, newAccessToken, newRefreshToken, newExpiresAt)
-		h.pool.UpdateToken(id, newAccessToken, newRefreshToken, newExpiresAt)
+		h.pool.UpdateToken(id, newAccessToken, newRefreshToken, newExpiresAt, profileArn)
 		if profileArn != "" {
 			account.ProfileArn = profileArn
 			config.UpdateAccountProfileArn(id, profileArn)
@@ -3555,6 +3567,10 @@ func (h *Handler) apiGetAccountFull(w http.ResponseWriter, r *http.Request, id s
 		"region":            account.Region,
 		"expiresAt":         account.ExpiresAt,
 		"machineId":         account.MachineId,
+		"profileArn":        account.ProfileArn,
+		"tokenEndpoint":     account.TokenEndpoint,
+		"issuerUrl":         account.IssuerURL,
+		"scopes":            account.Scopes,
 		"weight":            account.Weight,
 		"overageStatus":     account.OverageStatus,
 		"overageCapability": account.OverageCapability,

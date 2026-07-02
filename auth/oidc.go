@@ -7,6 +7,8 @@ import (
 	"io"
 	"kiro-go/config"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -30,10 +32,74 @@ func RefreshToken(account *config.Account) (string, string, int64, string, error
 	}
 	client := GetAuthClientForProxy(proxyURL)
 
+	if strings.EqualFold(strings.TrimSpace(account.AuthMethod), "external_idp") {
+		config.NormalizeExternalIdpAccount(account)
+		return refreshExternalIdpToken(account.RefreshToken, account.ClientID, account.TokenEndpoint, account.Scopes, client)
+	}
 	if account.AuthMethod == "social" {
 		return refreshSocialToken(account.RefreshToken, client)
 	}
 	return refreshOIDCToken(account.RefreshToken, account.ClientID, account.ClientSecret, account.Region, client)
+}
+
+func refreshExternalIdpToken(refreshToken, clientID, tokenEndpoint, scopes string, client *http.Client) (string, string, int64, string, error) {
+	if clientID == "" || tokenEndpoint == "" {
+		return "", "", 0, "", fmt.Errorf("external IdP refresh requires clientId and tokenEndpoint")
+	}
+	form := url.Values{}
+	form.Set("client_id", clientID)
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", refreshToken)
+	if scopes != "" {
+		form.Set("scope", scopes)
+	}
+	accessToken, newRefreshToken, expiresIn, err := postExternalIdpToken(client, tokenEndpoint, form)
+	if err != nil {
+		return "", "", 0, "", err
+	}
+	if newRefreshToken == "" {
+		newRefreshToken = refreshToken
+	}
+	expiresAt := time.Now().Unix() + int64(expiresIn)
+	return accessToken, newRefreshToken, expiresAt, "", nil
+}
+
+func postExternalIdpToken(client *http.Client, tokenEndpoint string, form url.Values) (accessToken, refreshToken string, expiresIn int, err error) {
+	if strings.TrimSpace(tokenEndpoint) == "" {
+		return "", "", 0, fmt.Errorf("external IdP token endpoint is empty")
+	}
+	req, err := http.NewRequest("POST", tokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", "", 0, fmt.Errorf("failed to build external IdP token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("external IdP token request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("failed to read external IdP token response: %w", err)
+	}
+	var out struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresIn    int    `json:"expires_in"`
+		Error        string `json:"error"`
+		ErrorDesc    string `json:"error_description"`
+	}
+	_ = json.Unmarshal(body, &out)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || out.AccessToken == "" {
+		if out.Error != "" {
+			return "", "", 0, fmt.Errorf("external IdP token exchange failed (status %d): %s: %s", resp.StatusCode, out.Error, out.ErrorDesc)
+		}
+		return "", "", 0, fmt.Errorf("external IdP token exchange failed (status %d): %s", resp.StatusCode, string(body))
+	}
+	return out.AccessToken, out.RefreshToken, out.ExpiresIn, nil
 }
 
 // refreshOIDCToken IdC/Builder ID token 刷新

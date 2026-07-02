@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"kiro-go/config"
 	"net/http"
+	"strings"
 )
 
 const (
@@ -62,6 +63,11 @@ func applyKiroBaseHeaders(req *http.Request, account *config.Account, values kir
 	req.Header.Set("User-Agent", values.UserAgent)
 	req.Header.Set("x-amz-user-agent", values.AmzUserAgent)
 	req.Header.Set("x-amzn-codewhisperer-optout", "true")
+	// External IdP (enterprise SSO, e.g. Azure AD) tokens must carry TokenType or
+	// CodeWhisperer returns an empty profile list and rejects data-plane calls.
+	if account != nil && strings.EqualFold(strings.TrimSpace(account.AuthMethod), "external_idp") {
+		req.Header.Set("TokenType", "EXTERNAL_IDP")
+	}
 	if values.Host != "" {
 		req.Host = values.Host
 	}

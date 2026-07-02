@@ -21,7 +21,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Endpoint configuration (auto-fallback on quota exhaustion).
+// Endpoint configuration (fallback on transport/5xx; HTTP 429 stops immediately).
 type kiroEndpoint struct {
 	URL       string
 	Origin    string
@@ -420,10 +420,10 @@ func CallKiroAPI(account *config.Account, payload *KiroPayload, callback *KiroSt
 		}
 
 		if resp.StatusCode == 429 {
+			rateLimitErr := newKiroRateLimitError(ep, resp)
 			resp.Body.Close()
-			logger.Warnf("[KiroAPI] Endpoint %s quota exhausted (429), trying next...", ep.Name)
-			lastErr = fmt.Errorf("quota exhausted on %s", ep.Name)
-			continue
+			logger.Warnf("[KiroAPI] Endpoint %s rate limited (429): %v", ep.Name, rateLimitErr)
+			return rateLimitErr
 		}
 
 		if resp.StatusCode != 200 {

@@ -45,13 +45,18 @@ type Account struct {
 	RefreshToken string `json:"refreshToken"`           // OAuth refresh token for token renewal
 	ClientID     string `json:"clientId,omitempty"`     // OIDC client ID (for IdC auth)
 	ClientSecret string `json:"clientSecret,omitempty"` // OIDC client secret (for IdC auth)
-	AuthMethod   string `json:"authMethod"`             // Authentication method: "idc" (AWS IdC) or "social" (GitHub/Google)
-	Provider     string `json:"provider,omitempty"`     // Identity provider name (e.g., "BuilderId", "GitHub")
+	AuthMethod   string `json:"authMethod"`             // Authentication method: idc, social, or external_idp (enterprise SSO)
+	Provider     string `json:"provider,omitempty"`     // Identity provider name (e.g., "BuilderId", "GitHub", "AzureAD")
 	Region       string `json:"region"`                 // AWS region for OIDC endpoints
 	StartUrl     string `json:"startUrl,omitempty"`     // AWS SSO start URL
 	ExpiresAt    int64  `json:"expiresAt,omitempty"`    // Token expiration timestamp (Unix seconds)
 	MachineId    string `json:"machineId,omitempty"`    // UUID machine identifier for request tracking
 	ProfileArn   string `json:"profileArn,omitempty"`   // CodeWhisperer/Kiro profile ARN for generation requests
+
+	// External IdP (enterprise SSO, e.g. Azure AD) refresh metadata.
+	TokenEndpoint string `json:"tokenEndpoint,omitempty"` // IdP OAuth2 token endpoint (refresh_token grant)
+	IssuerURL     string `json:"issuerUrl,omitempty"`     // IdP OIDC issuer URL
+	Scopes        string `json:"scopes,omitempty"`        // Space-separated scopes granted by the IdP
 
 	// Per-account outbound proxy (falls back to global ProxyURL if empty)
 	ProxyURL string `json:"proxyURL,omitempty"`
@@ -316,6 +321,18 @@ func Load() error {
 			return err
 		}
 	}
+
+	externalIdpMigrated := false
+	for i := range cfg.Accounts {
+		if NormalizeExternalIdpAccount(&cfg.Accounts[i]) {
+			externalIdpMigrated = true
+		}
+	}
+	if externalIdpMigrated {
+		if err := saveLocked(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -507,6 +524,34 @@ func UpdateAccountProfileArn(id, profileArn string) error {
 			cfg.Accounts[i].ProfileArn = profileArn
 			return Save()
 		}
+	}
+	return nil
+}
+
+func UpdateAccountExternalIdpMetadata(id, tokenEndpoint, issuerURL, scopes string) error {
+	cfgLock.Lock()
+	defer cfgLock.Unlock()
+	changed := false
+	for i, a := range cfg.Accounts {
+		if a.ID != id {
+			continue
+		}
+		if tokenEndpoint != "" && cfg.Accounts[i].TokenEndpoint != tokenEndpoint {
+			cfg.Accounts[i].TokenEndpoint = tokenEndpoint
+			changed = true
+		}
+		if issuerURL != "" && cfg.Accounts[i].IssuerURL != issuerURL {
+			cfg.Accounts[i].IssuerURL = issuerURL
+			changed = true
+		}
+		if scopes != "" && cfg.Accounts[i].Scopes != scopes {
+			cfg.Accounts[i].Scopes = scopes
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return Save()
 	}
 	return nil
 }
