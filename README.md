@@ -182,7 +182,7 @@ Add the provider below to `~/.config/opencode/opencode.json` under `"provider"`.
 }
 ```
 
-Select a model in OpenCode, for example `kiro-go/claude-sonnet-5-thinking`. No OpenCode plugin is required — Kiro-Go handles auth and account pooling on the proxy side.
+Select a model in OpenCode, for example `kiro-go/claude-sonnet-5-thinking`.
 
 ### Native thinking effort (Sonnet 5 / Opus 4.8+)
 
