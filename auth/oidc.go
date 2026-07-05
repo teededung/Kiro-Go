@@ -32,6 +32,10 @@ func RefreshToken(account *config.Account) (string, string, int64, string, error
 	}
 	client := GetAuthClientForProxy(proxyURL)
 
+	// External IdP (enterprise SSO, e.g. Azure AD) tokens are refreshed against the
+	// IdP token endpoint (refresh_token grant, public client), NOT the AWS SSO OIDC
+	// endpoint. Selecting it on AuthMethod (rather than letting it fall through to the
+	// OIDC branch, which requires clientSecret) is what makes these accounts refresh.
 	if strings.EqualFold(strings.TrimSpace(account.AuthMethod), "external_idp") {
 		config.NormalizeExternalIdpAccount(account)
 		return refreshExternalIdpToken(account.RefreshToken, account.ClientID, account.TokenEndpoint, account.Scopes, client)
@@ -42,6 +46,12 @@ func RefreshToken(account *config.Account) (string, string, int64, string, error
 	return refreshOIDCToken(account.RefreshToken, account.ClientID, account.ClientSecret, account.Region, client)
 }
 
+// refreshExternalIdpToken refreshes an external-IdP (enterprise SSO) access token
+// through the IdP token endpoint using the OAuth2 refresh_token grant for a public
+// client (no client secret). offline_access in the original scopes is what makes a
+// refresh token available. The IdP issues no profileArn (it is resolved separately
+// via ListAvailableProfiles using the EXTERNAL_IDP token type), so "" is returned
+// for the profileArn.
 func refreshExternalIdpToken(refreshToken, clientID, tokenEndpoint, scopes string, client *http.Client) (string, string, int64, string, error) {
 	if clientID == "" || tokenEndpoint == "" {
 		return "", "", 0, "", fmt.Errorf("external IdP refresh requires clientId and tokenEndpoint")
@@ -57,6 +67,8 @@ func refreshExternalIdpToken(refreshToken, clientID, tokenEndpoint, scopes strin
 	if err != nil {
 		return "", "", 0, "", err
 	}
+	// Some IdPs (Azure AD) rotate refresh tokens; others omit it on refresh. Keep the
+	// existing refresh token when the response does not carry a new one.
 	if newRefreshToken == "" {
 		newRefreshToken = refreshToken
 	}
@@ -64,6 +76,10 @@ func refreshExternalIdpToken(refreshToken, clientID, tokenEndpoint, scopes strin
 	return accessToken, newRefreshToken, expiresAt, "", nil
 }
 
+// postExternalIdpToken performs a form-encoded POST to an external-IdP token
+// endpoint and maps the snake_case OAuth2 token response onto the standard return
+// shape. Shared by the authorization-code exchange (login) and the refresh_token
+// grant (renewal).
 func postExternalIdpToken(client *http.Client, tokenEndpoint string, form url.Values) (accessToken, refreshToken string, expiresIn int, err error) {
 	if strings.TrimSpace(tokenEndpoint) == "" {
 		return "", "", 0, fmt.Errorf("external IdP token endpoint is empty")
