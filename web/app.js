@@ -2459,6 +2459,25 @@
       autoRefreshNewAccount(d.account?.id);
     } else toastError(t('common.failed') + ': ' + (d.error || ''));
   }
+  function normalizeCredentialImportItem(raw) {
+    const src = raw.credentials ? Object.assign({}, raw, raw.credentials) : raw;
+    return {
+      refreshToken: src.refreshToken || src.refresh_token || '',
+      accessToken: src.accessToken || src.access_token || '',
+      clientId: src.clientId || src.client_id || '',
+      clientSecret: src.clientSecret || src.client_secret || '',
+      region: src.region || 'us-east-1',
+      authMethod: src.authMethod || src.auth_method || '',
+      provider: src.provider || src.idp || '',
+      tokenEndpoint: src.tokenEndpoint || src.token_endpoint || '',
+      issuerUrl: src.issuerUrl || src.issuer_url || '',
+      scopes: src.scopes || '',
+      profileArn: src.profileArn || src.profile_arn || '',
+      id: src.id || '',
+      email: src.email || '',
+      userId: src.userId || src.user_id || ''
+    };
+  }
   async function importCredentials() {
     const raw = $('credJson').value.trim();
     if (!raw) { toastWarning(t('credentials.jsonError')); return; }
@@ -2467,27 +2486,9 @@
     try {
       const json = JSON.parse(raw);
       if (json.accounts && Array.isArray(json.accounts)) {
-        items = json.accounts.map(a => {
-          const c = a.credentials || {};
-          return {
-            refreshToken: c.refreshToken || a.refreshToken,
-            accessToken: c.accessToken || a.accessToken,
-            clientId: c.clientId || a.clientId,
-            clientSecret: c.clientSecret || a.clientSecret,
-            region: c.region || a.region,
-            authMethod: c.authMethod || a.authMethod,
-            provider: c.provider || a.provider || a.idp,
-            tokenEndpoint: c.tokenEndpoint || a.tokenEndpoint,
-            issuerUrl: c.issuerUrl || a.issuerUrl,
-            scopes: c.scopes || a.scopes,
-            id: a.id,
-            email: c.email || a.email,
-            profileArn: c.profileArn || a.profileArn,
-            userId: a.userId
-          };
-        });
+        items = json.accounts.map(normalizeCredentialImportItem);
       } else {
-        items = Array.isArray(json) ? json : [json];
+        items = (Array.isArray(json) ? json : [json]).map(normalizeCredentialImportItem);
       }
     } catch {
       const parsed = parseLineCredentials(raw);
@@ -2502,9 +2503,9 @@
         return;
       }
     }
-    let ok = 0, fail = 0, newIds = [];
+    let ok = 0, fail = 0, lastError = '', newIds = [];
     for (const item of items) {
-      if (!item.refreshToken) { fail++; continue; }
+      if (!item.refreshToken) { fail++; lastError = 'missing refreshToken'; continue; }
       const EXTERNAL_IDP = ['external_idp','azuread','azure','entra','entra-id','microsoft','m365','office365','external'];
       let authMethod = (item.authMethod || '').toLowerCase();
       if (EXTERNAL_IDP.includes(authMethod) || item.tokenEndpoint) {
@@ -2532,18 +2533,20 @@
         scopes: item.scopes || '',
         ...(item.id ? { id: item.id } : {}),
         ...(item.email ? { email: item.email } : {}),
-        ...(item.profileArn ? { profileArn: item.profileArn } : {})
+        ...(item.profileArn ? { profileArn: item.profileArn } : {}),
+        ...(item.userId ? { userId: item.userId } : {})
       };
       try {
         const res = await api('/auth/credentials', { method: 'POST', body: JSON.stringify(payload) });
         const d = await res.json();
         if (d.success) { ok++; if (d.account?.id) newIds.push(d.account.id); }
-        else fail++;
-      } catch { fail++; }
+        else { fail++; lastError = d.error || 'unknown'; }
+      } catch (e) { fail++; lastError = e && e.message ? e.message : 'request failed'; }
     }
     closeModal(); loadAccounts(); loadStats();
     let msg = t('sso.importSuccess', ok);
     if (fail > 0) msg += t('sso.importPartial', fail);
+    if (fail > 0 && lastError) msg += ' — ' + lastError;
     if (skipped > 0) msg += t('credentials.lineParseSkipped', skipped);
     toastPrimary(msg, { duration: 5200 });
     newIds.forEach(autoRefreshNewAccount);

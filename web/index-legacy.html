@@ -2840,36 +2840,34 @@
             if (d.success) { closeModal(); loadAccounts(); loadStats(); alert(t('local.importSuccess') + ': ' + (d.account?.email || d.account?.id)); autoRefreshNewAccount(d.account?.id); }
             else alert(t('common.failed') + ': ' + d.error);
         }
+        function normalizeCredentialImportItem(raw) {
+            const src = raw.credentials ? Object.assign({}, raw, raw.credentials) : raw;
+            return {
+                refreshToken: src.refreshToken || src.refresh_token || '',
+                accessToken: src.accessToken || src.access_token || '',
+                clientId: src.clientId || src.client_id || '',
+                clientSecret: src.clientSecret || src.client_secret || '',
+                region: src.region || 'us-east-1',
+                authMethod: src.authMethod || src.auth_method || '',
+                provider: src.provider || src.idp || '',
+                tokenEndpoint: src.tokenEndpoint || src.token_endpoint || '',
+                issuerUrl: src.issuerUrl || src.issuer_url || '',
+                scopes: src.scopes || '',
+                profileArn: src.profileArn || src.profile_arn || '',
+                id: src.id || '',
+                email: src.email || '',
+                userId: src.userId || src.user_id || ''
+            };
+        }
         async function importCredentials() {
             try {
                 const json = JSON.parse(document.getElementById('credJson').value.trim());
                 // 兼容 Kiro Account Manager 导出格式 {version, accounts: [...]}
                 let items;
                 if (json.accounts && Array.isArray(json.accounts)) {
-                    // AccountExportData 格式，从 accounts[].credentials 提取
-                    items = json.accounts.map(a => {
-                        const c = a.credentials || {};
-                        return {
-                            refreshToken: c.refreshToken || a.refreshToken,
-                            // accessToken is REQUIRED for external_idp trust-on-import
-                            // (the JWT's exp becomes ExpiresAt; no live refresh round-trip).
-                            accessToken: c.accessToken || a.accessToken,
-                            clientId: c.clientId || a.clientId,
-                            clientSecret: c.clientSecret || a.clientSecret,
-                            region: c.region || a.region,
-                            authMethod: c.authMethod || a.authMethod,
-                            provider: c.provider || a.provider || a.idp,
-                            tokenEndpoint: c.tokenEndpoint || a.tokenEndpoint,
-                            issuerUrl: c.issuerUrl || a.issuerUrl,
-                            scopes: c.scopes || a.scopes,
-                            id: a.id,
-                            email: c.email || a.email,
-                            profileArn: c.profileArn || a.profileArn,
-                            userId: a.userId
-                        };
-                    });
+                    items = json.accounts.map(normalizeCredentialImportItem);
                 } else {
-                    items = Array.isArray(json) ? json : [json];
+                    items = (Array.isArray(json) ? json : [json]).map(normalizeCredentialImportItem);
                 }
                 let success = 0, failed = 0, errors = [], newIds = [];
                 for (const item of items) {
@@ -2891,7 +2889,7 @@
                     if (!provider && authMethod === 'external_idp') provider = 'AzureAD';
                     if (!provider && authMethod === 'social') provider = 'Google';
                     if (!provider && authMethod === 'idc') provider = 'BuilderId';
-                    const payload = { refreshToken: item.refreshToken, accessToken: item.accessToken || '', clientId: item.clientId || '', clientSecret: item.clientSecret || '', authMethod: authMethod, provider: provider, region: item.region || 'us-east-1', tokenEndpoint: item.tokenEndpoint || '', issuerUrl: item.issuerUrl || '', scopes: item.scopes || '', ...(item.id ? { id: item.id } : {}), ...(item.email ? { email: item.email } : {}), ...(item.profileArn ? { profileArn: item.profileArn } : {}) };
+                    const payload = { refreshToken: item.refreshToken, accessToken: item.accessToken || '', clientId: item.clientId || '', clientSecret: item.clientSecret || '', authMethod: authMethod, provider: provider, region: item.region || 'us-east-1', tokenEndpoint: item.tokenEndpoint || '', issuerUrl: item.issuerUrl || '', scopes: item.scopes || '', ...(item.id ? { id: item.id } : {}), ...(item.email ? { email: item.email } : {}), ...(item.profileArn ? { profileArn: item.profileArn } : {}), ...(item.userId ? { userId: item.userId } : {}) };
                     try {
                         const res = await fetch('/admin/api/auth/credentials', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Password': password }, body: JSON.stringify(payload) });
                         const d = await res.json();
